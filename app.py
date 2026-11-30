@@ -1,4 +1,3 @@
-python
 import streamlit as st
 import pandas as pd
 from google import genai
@@ -28,7 +27,12 @@ class InvoiceData(BaseModel):
 
 with st.sidebar:
     st.header("⚙️ Настройки")
-    api_key = st.text_input("Google Gemini API Key", type="password", help="Вземете безплатен ключ от ://google.com")
+    default_key = ""
+    try:
+        default_key = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        pass
+    api_key = st.text_input("Google Gemini API Key", value=default_key, type="password", help="Вземете безплатен ключ от aistudio.google.com")
     
     st.subheader("1. Номенклатура")
     nomen_file = st.file_uploader("Качете актуална номенклатура (CSV, XLS или XLSX)", type=["csv", "xls", "xlsx"])
@@ -92,7 +96,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                 try:
                     response = client.models.generate_content(
                         model="gemini-2.5-flash",
-                        contents=,
+                        contents=[image, prompt],
                         config=types.GenerateContentConfig(
                             response_mime_type="application/json",
                             response_schema=InvoiceData,
