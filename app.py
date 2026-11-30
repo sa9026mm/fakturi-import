@@ -43,9 +43,9 @@ with st.sidebar:
     elif os.path.exists("nomenklatura.csv"):
         df_nomen = pd.read_csv("nomenklatura.csv")
         st.info(f"Използва се локален nomenklatura.csv ({len(df_nomen)} артикула)")
-    elif os.path.exists("nomenklatura.xlsx"):
-        df_nomen = pd.read_excel("nomenklatura.xlsx")
-        st.info(f"Използва се локален nomenklatura.xlsx ({len(df_nomen)} артикула)")
+    elif os.path.exists("nomenklatura.xls"):
+        df_nomen = pd.read_excel("nomenklatura.xls")
+        st.info(f"Използва се локален nomenklatura.xls ({len(df_nomen)} артикула)")
 
     st.subheader("2. Специални правила (Памет)")
     default_rules = (
