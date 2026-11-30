@@ -9,16 +9,14 @@ import io
 import json
 import os
 
-# --- НАСТРОЙКИ НА СТРАНИЦАТА ---
 st.set_page_config(page_title="Импорт на фактури", page_icon="🧾", layout="wide")
 st.title("🧾 Автоматичен импорт на фактури в 12-колонен шаблон")
 
-# --- СХЕМА ЗА ИЗВЛИЧАНЕ НА ДАННИ ОТ СНИМКАТА ---
 class InvoiceRow(BaseModel):
     doc_name: str = Field(description="Точно наименование на артикула от фактурата")
     barcode: str = Field(default="", description="Баркод/EAN ако е изписан на фактурата, иначе празно")
     raw_qty: float = Field(description="Количеството по фактура")
-    pieces_per_pack: int = Field(default=1, description="Брой единични бройки в опаковка, ако е фактурирано на кутия/стек/чувал (напр. 'кутия х 60бр' -> 60). Иначе 1")
+    pieces_per_pack: int = Field(default=1, description="Брой единични бройки в опаковка, ако е фактурирано на кутия/стекове/чувал. Иначе 1")
     unit_price_no_vat: float = Field(description="Крайна единична цена БЕЗ ДДС за 1 единична бройка след всички отстъпки. Ако на фактурата цената е с ДДС, раздели на 1.20. Ако е бонус/100% отстъпка -> 0.0")
     matched_art_no: str = Field(description="Точният Арт № от предоставената номенклатура (само числото, без .0). Ако артикулът липсва в номенклатурата, остави празно ''")
     matched_nomen_name: str = Field(default="", description="Името на артикула от номенклатурата за визуална проверка на екрана")
@@ -28,13 +26,12 @@ class InvoiceData(BaseModel):
     currency: str = Field(default="EUR", description="Валута на документа: 'EUR' или 'BGN'")
     rows: list[InvoiceRow]
 
-# --- СТРАНИЧЕН ПАНЕЛ ЗА НАСТРОЙКИ ---
 with st.sidebar:
     st.header("⚙️ Настройки")
     api_key = st.text_input("Google Gemini API Key", type="password", help="Вземете безплатен ключ от ://google.com")
     
     st.subheader("1. Номенклатура")
-    nomen_file = st.file_uploader("Качете актуална номенклатура (CSV или XLSX)", type=["csv", "xlsx"])
+    nomen_file = st.file_uploader("Качете актуална номенклатура (CSV, XLS или XLSX)", type=["csv", "xls", "xlsx"])
     
     df_nomen = None
     if nomen_file is not None:
@@ -46,6 +43,9 @@ with st.sidebar:
     elif os.path.exists("nomenklatura.xls"):
         df_nomen = pd.read_excel("nomenklatura.xls")
         st.info(f"Използва се локален nomenklatura.xls ({len(df_nomen)} артикула)")
+    elif os.path.exists("nomenklatura.xlsx"):
+        df_nomen = pd.read_excel("nomenklatura.xlsx")
+        st.info(f"Използва се локален nomenklatura.xlsx ({len(df_nomen)} артикула)")
 
     st.subheader("2. Специални правила (Памет)")
     default_rules = (
@@ -57,7 +57,6 @@ with st.sidebar:
     )
     custom_rules = st.text_area("Правила за съответствия и изключения:", value=default_rules, height=200)
 
-# --- ОСНОВЕН ЕКРАН ---
 uploaded_images = st.file_uploader("Качете снимки на фактури", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
 
 if st.button("🚀 Генерирай файлове за импорт", type="primary"):
@@ -104,7 +103,6 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                     data = json.loads(response.text)
                     st.subheader(f"📄 Фактура № {data['doc_number']} (Валута: {data['currency']})")
                     
-                    # Изграждане на точния 12-колонен шаблон за импорт
                     import_rows = []
                     for r in data['rows']:
                         qty = float(r['raw_qty'] * r['pieces_per_pack'])
@@ -129,11 +127,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                         })
                     
                     df_full = pd.DataFrame(import_rows)
-                    
-                    # Редактируема таблица на екрана (включва помощна колона за лесна проверка)
                     edited_df = st.data_editor(df_full, num_rows="dynamic", key=f"ed_{img_file.name}", use_container_width=True)
-                    
-                    # Премахване на помощната колона при запис в Excel, за да останат точно 12-те колони
                     export_df = edited_df.drop(columns=["_Проверка (Фактура -> Номенклатура)"])
 
                     output = io.BytesIO()
