@@ -7,6 +7,7 @@ from PIL import Image
 import io
 import json
 import os
+import time
 
 st.set_page_config(page_title="Импорт на фактури", page_icon="🧾", layout="wide")
 st.title("🧾 Автоматичен импорт на фактури в 12-колонен шаблон")
@@ -15,7 +16,7 @@ class InvoiceRow(BaseModel):
     doc_name: str = Field(description="Точно наименование на артикула от фактурата")
     barcode: str = Field(default="", description="Баркод/EAN ако е изписан на фактурата, иначе празно")
     raw_qty: float = Field(description="Количеството по фактура")
-    pieces_per_pack: int = Field(default=1, description="Брой единични бройки в опаковка, ако е фактурирано на кутия/стекове/чувал. Иначе 1")
+    pieces_per_pack: int = Field(default=1, description="Брой единични бройки в опаковка, ако е фактурирано на кутия/стек/чувал. Иначе 1")
     unit_price_no_vat: float = Field(description="Крайна единична цена БЕЗ ДДС за 1 единична бройка след всички отстъпки. Ако на фактурата цената е с ДДС, раздели на 1.20. Ако е бонус/100% отстъпка -> 0.0")
     matched_art_no: str = Field(description="Точният Арт № от предоставената номенклатура (само числото, без .0). Ако артикулът липсва в номенклатурата, остави празно ''")
     matched_nomen_name: str = Field(default="", description="Името на артикула от номенклатурата за визуална проверка на екрана")
@@ -25,14 +26,60 @@ class InvoiceData(BaseModel):
     currency: str = Field(default="EUR", description="Валута на документа: 'EUR' или 'BGN'")
     rows: list[InvoiceRow]
 
+def optimize_image(img_file, max_size=1800):
+    image = Image.open(img_file)
+    if image.mode in ("RGBA", "P"):
+        image = image.convert("RGB")
+    if max(image.size) > max_size:
+        image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    return image
+
+def generate_with_fallback(client, image, prompt):
+    models_to_try = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-2.5-pro"
+    ]
+    last_error = None
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[image, prompt],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=InvoiceData,
+                        temperature=0.1,
+                    ),
+                )
+                return response, model_name
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                if "503" in err_str or "429" in err_str or "overloaded" in err_str.lower() or "demand" in err_str.lower():
+                    time.sleep(3)
+                    continue
+                else:
+                    break
+    raise last_error
+
 with st.sidebar:
     st.header("⚙️ Настройки")
-    default_key = ""
+    default_api_key = ""
     try:
-        default_key = st.secrets.get("GEMINI_API_KEY", "")
+        if "GEMINI_API_KEY" in st.secrets:
+            default_api_key = st.secrets["GEMINI_API_KEY"]
     except Exception:
         pass
-    api_key = st.text_input("Google Gemini API Key", value=default_key, type="password", help="Вземете безплатен ключ от aistudio.google.com")
+
+    api_key = st.text_input(
+        "Google Gemini API Key",
+        value=default_api_key,
+        type="password",
+        help="Вземете безплатен ключ от aistudio.google.com"
+    )
     
     st.subheader("1. Номенклатура")
     nomen_file = st.file_uploader("Качете актуална номенклатура (CSV, XLS или XLSX)", type=["csv", "xls", "xlsx"])
@@ -79,7 +126,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
 
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
-                image = Image.open(img_file)
+                image = optimize_image(img_file)
                 
                 prompt = f"""
                 Ти си експерт по складово заприхождаване.
@@ -94,18 +141,9 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                 """
 
                 try:
-                    response = client.models.generate_content(
-                        model="gemini-3.8-flash",
-                        contents=[image, prompt],
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=InvoiceData,
-                            temperature=0.1,
-                        ),
-                    )
-                    
+                    response, used_model = generate_with_fallback(client, image, prompt)
                     data = json.loads(response.text)
-                    st.subheader(f"📄 Фактура № {data['doc_number']} (Валута: {data['currency']})")
+                    st.subheader(f"📄 Фактура № {data['doc_number']} (Валута: {data['currency']}) — модел: {used_model}")
                     
                     import_rows = []
                     for r in data['rows']:
