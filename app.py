@@ -41,7 +41,7 @@ def generate_with_fallback(client, image, prompt):
         if "gemini" in m.name and ("flash" in m.name.lower() or "pro" in m.name.lower()) and "image" not in m.name.lower() and "audio" not in m.name.lower()
     ]
    models_to_try = sorted(available, key=lambda x: ("lite" in x.lower(), "pro" in x.lower()))
-    last_error = None
+   last_error = None
     for model_name in models_to_try:
         for attempt in range(2):
             try:
