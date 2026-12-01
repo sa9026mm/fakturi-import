@@ -35,12 +35,12 @@ def optimize_image(img_file, max_size=1800):
     return image
 
 def generate_with_fallback(client, image, prompt):
-    available = [
+   available = [
         m.name.replace("models/", "")
         for m in client.models.list()
-        if "gemini" in m.name and "flash" in m.name.lower() and "image" not in m.name.lower() and "audio" not in m.name.lower()
+        if "gemini" in m.name and ("flash" in m.name.lower() or "pro" in m.name.lower()) and "image" not in m.name.lower() and "audio" not in m.name.lower()
     ]
-    models_to_try = ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-3.1-pro-preview", "gemini-3.1-flash-lite-preview"]
+    models_to_try = sorted(available, key=lambda x: ("lite" in x.lower(), "pro" in x.lower()))
     last_error = None
     for model_name in models_to_try:
         for attempt in range(2):
