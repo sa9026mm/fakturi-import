@@ -16,7 +16,7 @@ class InvoiceRow(BaseModel):
     doc_name: str = Field(description="Точно наименование на артикула от фактурата")
     barcode: str = Field(default="", description="Баркод/EAN ако е изписан на фактурата, иначе празно")
     raw_qty: float = Field(description="Количеството по фактура")
-    pieces_per_pack: int = Field(default=1, description="Брой единични бройки в опаковка, ако е фактурирано на кутия/стек/чувал. Иначе 1")
+    pieces_per_pack: int = Field(default=1, description="Брой единични бройки в опаковка, ако е фактурирано на кутия/стекове/чувал. Иначе 1")
     unit_price_no_vat: float = Field(description="Крайна единична цена БЕЗ ДДС за 1 единична бройка след всички отстъпки. Ако на фактурата цената е с ДДС, раздели на 1.20. Ако е бонус/100% отстъпка -> 0.0")
     matched_art_no: str = Field(description="Точният Арт № от предоставената номенклатура (само числото, без .0). Ако артикулът липсва в номенклатурата, остави празно ''")
     matched_nomen_name: str = Field(default="", description="Името на артикула от номенклатурата за визуална проверка на екрана")
@@ -26,7 +26,7 @@ class InvoiceData(BaseModel):
     currency: str = Field(default="EUR", description="Валута на документа: 'EUR' или 'BGN'")
     rows: list[InvoiceRow]
 
-def optimize_image(img_file, max_size=1800):
+def optimize_image(img_file, max_size=1600):
     image = Image.open(img_file)
     if image.mode in ("RGBA", "P"):
         image = image.convert("RGB")
@@ -35,19 +35,19 @@ def optimize_image(img_file, max_size=1800):
     return image
 
 def generate_with_fallback(client, image, prompt):
-   available = [
+    available = [
         m.name.replace("models/", "")
         for m in client.models.list()
         if "gemini" in m.name and ("flash" in m.name.lower() or "pro" in m.name.lower()) and "image" not in m.name.lower() and "audio" not in m.name.lower()
     ]
-   models_to_try = sorted(available, key=lambda x: ("lite" in x.lower(), "pro" in x.lower()))
-   last_error = None
+    models_to_try = sorted(available, key=lambda x: ("lite" in x.lower(), "pro" in x.lower()))
+    last_error = None
     for model_name in models_to_try:
         for attempt in range(2):
             try:
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=[image, prompt],
+                    contents=,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=InvoiceData,
@@ -67,19 +67,8 @@ def generate_with_fallback(client, image, prompt):
 
 with st.sidebar:
     st.header("⚙️ Настройки")
-    default_api_key = ""
-    try:
-        if "GEMINI_API_KEY" in st.secrets:
-            default_api_key = st.secrets["GEMINI_API_KEY"]
-    except Exception:
-        pass
-
-    api_key = st.text_input(
-        "Google Gemini API Key",
-        value=default_api_key,
-        type="password",
-        help="Вземете безплатен ключ от aistudio.google.com"
-    )
+    secret_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
+    api_key = st.text_input("Google Gemini API Key", value=secret_key, type="password", help="Вземете безплатен ключ от ://google.com")
     
     st.subheader("1. Номенклатура")
     nomen_file = st.file_uploader("Качете актуална номенклатура (CSV, XLS или XLSX)", type=["csv", "xls", "xlsx"])
@@ -150,7 +139,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                         qty = float(r['raw_qty'] * r['pieces_per_pack'])
                         price_no_vat = round(float(r['unit_price_no_vat']), 4)
                         price_with_vat = round(price_no_vat * 1.20, 4)
-                        art_no = float(r['matched_art_no']) if str(r['matched_art_no']).strip().isdigit() else None
+                        art_no = float(r['matched_art_no']) if str(r.get('matched_art_no', '')).strip().isdigit() else None
                         
                         import_rows.append({
                             "Артикул": "",
@@ -187,3 +176,10 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
 
                 except Exception as e:
                     st.error(f"Грешка при обработка на {img_file.name}: {e}")
+Използвайте кода внимателно.
+2. Отворете app.py в GitHub в режим на редакция.
+3. Кликнете вътре в текстовото поле на редактора, натиснете Ctrl + A (избери всичко) ➡️ Ctrl + V (постави новия код).
+4. Натиснете зеления бутон Commit changes... горе вдясно (и потвърдете в прозорчето).
+5. Върнете се в fakturi-import.streamlit.app, презаредете страницата (F5) и пуснете фактурата.
+Копирайте целия код с бутона Copy, заменете съдържанието на app.py в GitHub чрез Ctrl + A и Ctrl + V и ми кажете как мина тестът на сайта!
+Отговорите на AI може да съдържат грешки. Научете повече
