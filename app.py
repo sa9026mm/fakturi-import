@@ -26,8 +26,10 @@ class InvoiceData(BaseModel):
     currency: str = Field(default="EUR", description="Валута на документа: 'EUR' или 'BGN'")
     rows: list[InvoiceRow]
 
-def optimize_image(img_file, max_size=1600):
-    image = Image.open(img_file)
+def prepare_file(uploaded_file, max_size=1600):
+    if uploaded_file.name.lower().endswith(".pdf"):
+        return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
+    image = Image.open(uploaded_file)
     if image.mode in ("RGBA", "P"):
         image = image.convert("RGB")
     if max(image.size) > max_size:
@@ -97,7 +99,7 @@ with st.sidebar:
     )
     custom_rules = st.text_area("Правила за съответствия и изключения:", value=default_rules, height=200)
 
-uploaded_images = st.file_uploader("Качете снимки на фактури", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
+uploaded_images = st.file_uploader("Качете снимки или PDF на фактури", type=["jpg", "jpeg", "png", "webp", "pdf"], accept_multiple_files=True)
 
 if st.button("🚀 Генерирай файлове за импорт", type="primary"):
     if not api_key:
@@ -115,7 +117,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
 
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
-                image = optimize_image(img_file)
+                image = prepare_file(img_file)
                 
                 prompt = f"""
                 Ти си експерт по складово заприхождаване.
