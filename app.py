@@ -47,7 +47,7 @@ def generate_with_fallback(client, image, prompt):
             try:
                 response = client.models.generate_content(
                     model=model_name,
-                    contents= ,
+                    contents=list((image, prompt)),
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=InvoiceData,
