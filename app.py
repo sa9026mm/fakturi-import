@@ -154,7 +154,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                         
                         import_rows.append({
                             "Артикул": "",
-                            "Баркод": r['barcode'],
+                            "Баркод": r.get('barcode', ''),
                             "Kоличество": qty,
                             "Доставна цена с ДДС": price_with_vat,
                             "Доставна цена без ДДС": price_no_vat,
