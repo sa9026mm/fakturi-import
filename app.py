@@ -36,10 +36,10 @@ def optimize_image(img_file, max_size=1800):
 
 def generate_with_fallback(client, image, prompt):
     models_to_try = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-        "gemini-2.5-pro"
+        models_to_try = [
+        "gemini-3.8-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-3.8-flash-lite"
     ]
     last_error = None
     for model_name in models_to_try:
