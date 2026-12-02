@@ -48,7 +48,7 @@ class ICashClient:
             return True, res["data"]
         return False, res.get("error_message", "Грешка при вход в I-CASH")
 
-     def get_suppliers(self):
+    def get_suppliers(self):
         all_items = []
         page = 1
         while True:
