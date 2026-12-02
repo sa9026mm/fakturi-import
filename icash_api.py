@@ -37,7 +37,7 @@ class ICashClient:
         resp.raise_for_status()
         return resp.json()
 
-    def login(self):
+        def login(self):
         res = self._post("login", {
             "WareHouseID": self.warehouse_id,
             "UserID": self.user_id,
@@ -48,14 +48,14 @@ class ICashClient:
             return True, res["data"]
         return False, res.get("error_message", "Грешка при вход в I-CASH")
 
-   def get_suppliers(self):
-            res = self._post("get-contragents", {
+        def get_suppliers(self):
+        res = self._post("get-contragents", {
             "count": 500
             })
         if res.get("status") == 1:
             data = res.get("data", {})
             if isinstance(data, list):
-                return data
+            return data
             return data.get("Data", data.get("data", []))
         return []
 
