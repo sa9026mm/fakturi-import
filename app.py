@@ -193,7 +193,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
 for idx, doc in enumerate(st.session_state["processed_docs"]):
     st.subheader(f"📄 Фактура № {doc['doc_number']} (Валута: {doc['currency']}) — модел: {doc['used_model']}")
     edited_df = st.data_editor(doc["df"], num_rows="dynamic", key=f"ed_{idx}_{doc['file_name']}", use_container_width=True)
-        export_df = edited_df.drop(columns=["_Проверка (Фактура -> Номенклатура)"])
+    export_df = edited_df.drop(columns=["_Проверка (Фактура -> Номенклатура)"])
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
