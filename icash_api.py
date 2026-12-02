@@ -55,7 +55,7 @@ class ICashClient:
         if res.get("status") == 1:
             data = res.get("data", {})
             if isinstance(data, list):
-            return data
+                return data
             return data.get("Data", data.get("data", []))
         return []
 
