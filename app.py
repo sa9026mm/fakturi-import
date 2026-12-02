@@ -160,7 +160,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                     data = json.loads(response.text)
                     import_rows = []
                     for r in data['rows']:
-                        qty = float(r['raw_qty'] * r['pieces_per_pack'])
+                        qty = float(r.get('raw_qty', 1)) * float(r.get('pieces_per_pack', 1))
                         price_no_vat = round(float(r['unit_price_no_vat']), 4)
                         price_with_vat = round(price_no_vat * 1.20, 4)
                         art_no = float(r['matched_art_no']) if str(r.get('matched_art_no', '')).strip().isdigit() else None
