@@ -193,3 +193,50 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
 for idx, doc in enumerate(st.session_state["processed_docs"]):
     st.subheader(f"📄 Фактура № {doc['doc_number']} (Валута: {doc['currency']}) — модел: {doc['used_model']}")
     edited_df = st.data_editor(doc["df"], num_rows="dynamic", key=f"ed_{idx}_{doc['file_name']}", use_container_width=True)
+        export_df = edited_df.drop(columns=["_Проверка (Фактура -> Номенклатура)"])
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        export_df.to_excel(writer, index=False)
+    
+    st.download_button(
+        label=f"⬇️ Изтегли Import_{doc['doc_number']}.xlsx",
+        data=output.getvalue(),
+        file_name=f"Import_{doc['doc_number']}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"dl_{idx}_{doc['file_name']}"
+    )
+
+    if "icash_client" in st.session_state:
+        with st.expander(f"📤 Изпрати Фактура {doc['doc_number']} като ЧЕРНОВА в I-CASH", expanded=True):
+            stores = st.session_state.get("icash_stores", {})
+            registers = st.session_state.get("icash_registers", [])
+            suppliers = st.session_state.get("icash_suppliers", [])
+
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                store_id = st.selectbox("Обект / Склад", options=list(stores.keys()), format_func=lambda k: f"{k} - {stores[k]}", key=f"st_{idx}")
+            with col2:
+                reg_opts = [r["id"] for r in registers]
+                reg_map = {r["id"]: r["value"] for r in registers}
+                reg_id = st.selectbox("Каса / Устройство", options=reg_opts, format_func=lambda k: f"{k} - {reg_map.get(k, '')}", key=f"rg_{idx}")
+            with col3:
+                sup_opts = [None] + [s["ContragentID"] for s in suppliers]
+                sup_map = {s["ContragentID"]: s["ContragentName"] for s in suppliers}
+                sup_id = st.selectbox("Доставчик (по избор)", options=sup_opts, format_func=lambda k: "Без избран доставчик" if k is None else f"{sup_map.get(k, '')}", key=f"sp_{idx}")
+
+            if st.button(f"🚀 Запиши като ЧЕРНОВА в I-CASH", key=f"send_{idx}"):
+                ok, res = st.session_state["icash_client"].create_draft_delivery(
+                    store_id=store_id,
+                    cash_register_id=reg_id,
+                    contragent_id=sup_id,
+                    doc_number=doc["doc_number"],
+                    rows=edited_df.to_dict(orient="records")
+                )
+                if ok:
+                    st.success(f"✅ Създадена е чернова на доставка № {res['OperationID']} в I-CASH! Добавени редове: {res['added_count']}.")
+                    if res["skipped"]:
+                        st.warning("Пропуснати редове (без Арт №): " + ", ".join(res["skipped"]))
+                else:
+                    st.error(res)
+    st.divider()
