@@ -49,9 +49,9 @@ class ICashClient:
         return False, res.get("error_message", "Грешка при вход в I-CASH")
 
         def get_suppliers(self):
-        res = self._post("get-contragents", {
+            res = self._post("get-contragents", {
             "count": 500
-        })
+            })
         if res.get("status") == 1:
             data = res.get("data", {})
             if isinstance(data, list):
