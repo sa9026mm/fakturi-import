@@ -16,15 +16,15 @@ st.set_page_config(page_title="Импорт на фактури", page_icon="�
 st.title("🧾 Автоматичен импорт на фактури в 12-колонен шаблон")
 
 class InvoiceRow(BaseModel):
-    doc_name: str = Field(description="Точно наименование на артикула от фактурата")
-    barcode: str = Field(default="", description="Баркод/EAN ако е изписан на фактурата, иначе празно")
-    raw_qty: float = Field(description="Количеството по фактура")
-    pieces_per_pack: int = Field(default=1, description="Брой единични бройки в опаковка, ако е фактурирано на кутия/стекове/чувал. Иначе 1")
-    unit_price_no_vat: float = Field(description="Крайна единична цена БЕЗ ДДС за 1 единична бройка след всички отстъпки. Ако на фактурата цената е с ДДС, раздели на 1.20. Ако е бонус/100% отстъпка -> 0.0")
+    doc_name: str = Field(description="Exact product name from the invoice")
+    barcode: str = Field(default="", description="Barcode/EAN if printed on invoice, otherwise empty")
+    raw_qty: float = Field(description="Quantity on the invoice")
+    pieces_per_pack: int = Field(default=1, description="Pieces per pack if billed by box/pack (e.g. 'кутия х 10бр' -> 10), otherwise 1")
+    unit_price_no_vat: float = Field(description="Final unit price WITHOUT VAT for 1 single piece after all discounts. Divide by 1.20 if price includes VAT. 0.0 if bonus/free")
 
 class InvoiceData(BaseModel):
-    doc_number: str = Field(description="Номер на фактурата или стоковата разписка")
-    currency: str = Field(default="EUR", description="Валута на документа: 'EUR' или 'BGN'")
+    doc_number: str = Field(description="Invoice or delivery note number")
+    currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN'")
     rows: list[InvoiceRow]
 
 def prepare_file(uploaded_file, max_size=1600):
@@ -47,7 +47,6 @@ def match_item_locally(doc_name, barcode, df_nomen, custom_rules):
     name_norm = normalize_text(doc_name)
     barcode_clean = re.sub(r'\D', '', str(barcode or ''))
 
-    # 1. Проверка на специалните правила от rules.txt
     if "шато карнобат" in name_norm and ("3л" in name_norm or "3 l" in name_norm or "3.0" in name_norm):
         return 10.0, "Правило: Шато Карнобат 3л (Арт № 10)"
     if "сайкъл" in name_norm and ("750" in name_norm or "0.75" in name_norm):
@@ -63,14 +62,12 @@ def match_item_locally(doc_name, barcode, df_nomen, custom_rules):
                 art = float(m.group(2))
                 return art, f"Правило от списъка (Арт № {int(art)})"
 
-    # 2. Точно търсене по баркод
     if len(barcode_clean) >= 6 and 'Баркод' in df_nomen.columns:
         bc_matches = df_nomen[df_nomen['_bc'] == barcode_clean]
         if not bc_matches.empty:
             row = bc_matches.iloc[0]
             return float(row['_art']), f"[Баркод] {row['Име на артикул']}"
 
-    # 3. Умно сравнение по думи и сходство в името сред всички 3376 артикула
     doc_tokens = set(name_norm.split())
     if not doc_tokens:
         return None, "Неразпознат"
@@ -93,13 +90,13 @@ def match_item_locally(doc_name, barcode, df_nomen, custom_rules):
             best_score = score
             best_row = row
 
-    if best_row is not None and best_score >= 0.48:
+    if best_row is not None and best_score >= 0.45:
         return float(best_row['_art']), f"[{int(best_score*100)}%] {best_row['Име на артикул']}"
 
     return None, "❌ Не е намерен в номенклатурата"
 
 def generate_with_fallback(client, content_item, prompt):
-    models_to_try = ["gemini-2.5-flash", "gemini-3.1-flash-lite"]
+    models_to_try = ["gemini-3.1-flash-lite", "gemini-2.5-flash"]
     last_error = None
     for model_name in models_to_try:
         st.toast(f"Разчитам фактурата с {model_name}...")
@@ -207,5 +204,10 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
 
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
-                content_item = prepare_file(img_file)  
-                prompt = "Extract all invoice items, document number, and currency (EUR or BGN)."
+                content_item = prepare_file(img_file)
+                prompt = "Extract all product rows from this Bulgarian invoice or delivery note. Return doc_number, currency (EUR or BGN), and for every row: exact doc_name, barcode if present, raw_qty, pieces_per_pack (1 unless sold in box/pack), and final unit_price_no_vat for 1 single piece after discounts (divide by 1.20 if price has VAT, 0.0 if bonus)."
+                try:
+                    response, used_model = generate_with_fallback(client, content_item, prompt)
+                    data = json.loads(response.text)
+                    import_rows = []
+                    for r in data.get('rows', []):
