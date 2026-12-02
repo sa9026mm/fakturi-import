@@ -1,1 +1,105 @@
+import time
+import hmac
+import hashlib
+import requests
+
+class ICashClient:
+    def __init__(self, base_url, api_key, secret_key, warehouse_id, user_id):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = str(api_key).strip()
+        self.secret_key = str(secret_key).strip()
+        self.warehouse_id = str(warehouse_id).strip()
+        self.user_id = str(user_id).strip()
+        self.counter = 0
+        self.session_id = None
+
+    def _sign(self):
+        self.counter += 1
+        nonce = int(time.time()) + self.counter
+        message = f"{nonce}{self.warehouse_id}{self.api_key}".encode("utf-8")
+        signature = hmac.new(self.secret_key.encode("utf-8"), message, hashlib.sha256).hexdigest().upper()
+        return nonce, signature
+
+    def _post(self, endpoint, extra_params=None):
+        nonce, signature = self._sign()
+        payload = {
+            "api_key": self.api_key,
+            "nonce": nonce,
+            "signature": signature,
+        }
+        if self.session_id:
+            payload["ses"] = self.session_id
+        if extra_params:
+            payload.update(extra_params)
+
+        url = f"{self.base_url}/{endpoint.lstrip('/')}"
+        resp = requests.post(url, data=payload, timeout=20)
+        resp.raise_for_status()
+        return resp.json()
+
+    def login(self):
+        res = self._post("login", {
+            "WareHouseID": self.warehouse_id,
+            "UserID": self.user_id,
+            "details": "YES"
+        })
+        if res.get("status") == 1:
+            self.session_id = res["data"]["session_id"]
+            return True, res["data"]
+        return False, res.get("error_message", "Грешка при вход в I-CASH")
+
+    def get_suppliers(self):
+        res = self._post("get-contragents", {
+            "ContragentType": "SUPPLIER",
+            "count": 100
+        })
+        if res.get("status") == 1:
+            return res["data"].get("Data", [])
+        return []
+
+    def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows):
+        op_params = {
+            "ImportSource": "FakturiApp",
+            "ImportRefID": str(doc_number)[:30],
+            "OperationType": "Delivery",
+            "CashRegisterID": int(cash_register_id),
+            "StoreID": int(store_id),
+            "Comment": f"Автоматичен импорт от фактура № {doc_number}"
+        }
+        if contragent_id:
+            op_params["ContragentID"] = int(contragent_id)
+
+        op_res = self._post("new-operation", op_params)
+        if op_res.get("status") != 1:
+            return False, f"Грешка при създаване на операция: {op_res.get('error_message', op_res)}"
+
+        operation_id = op_res["data"]["OperationID"]
+        added_count = 0
+        skipped = []
+        for r in rows:
+            art_no = r.get("Артикулен номер")
+            if art_no is None or str(art_no).strip() == "" or str(art_no) == "nan":
+                skipped.append(r.get("_Проверка (Фактура -> Номенклатура)", "Неизвестен ред"))
+                continue
+
+            inv_id = str(int(float(art_no)))
+            qty = float(r.get("Kоличество", 0))
+            price = float(r.get("Доставна цена без ДДС", 0))
+
+            row_res = self._post("add-operation-sale-item", {
+                "OperationID": operation_id,
+                "SaleItemInventoryID": inv_id,
+                "Qty": qty,
+                "SaleItemSinglePrice": price
+            })
+            if row_res.get("status") == 1:
+                added_count += 1
+            else:
+                skipped.append(f"Арт № {inv_id}: {row_res.get('error_message', 'грешка')}")
+
+        return True, {
+            "OperationID": operation_id,
+            "added_count": added_count,
+            "skipped": skipped
+        }
 
