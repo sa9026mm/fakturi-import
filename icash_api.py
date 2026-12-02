@@ -48,25 +48,15 @@ class ICashClient:
             return True, res["data"]
         return False, res.get("error_message", "Грешка при вход в I-CASH")
 
-    def get_suppliers(self):
-        all_items = []
-        page = 1
-        while True:
-            res = self._post("get-contragents", {
-                "page": page,
-                "count": 100
-            })
-            if res.get("status") != 1:
-                break
+        def get_suppliers(self):
+        res = self._post("get-contragents", {"count": 100})
+        if res.get("status") == 1:
             data = res.get("data", {})
-            batch = data if isinstance(data, list) else data.get("Data", data.get("data", []))
-            if not batch:
-                break
-            all_items.extend(batch)
-            if len(batch) < 100 or page >= 30:
-                break
-            page += 1
-        return all_items
+            if isinstance(data, list):
+                return data
+            return data.get("Data", data.get("data", []))
+        return []
+
 
     def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows):
         op_params = {
