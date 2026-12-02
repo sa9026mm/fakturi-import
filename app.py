@@ -8,6 +8,7 @@ import io
 import json
 import os
 import time
+from icash_api import ICashClient
 
 st.set_page_config(page_title="Импорт на фактури", page_icon="🧾", layout="wide")
 st.title("🧾 Автоматичен импорт на фактури в 12-колонен шаблон")
@@ -36,7 +37,7 @@ def prepare_file(uploaded_file, max_size=1600):
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     return image
 
-def generate_with_fallback(client, image, prompt):
+def generate_with_fallback(client, content_item, prompt):
     available = [
         m.name.replace("models/", "")
         for m in client.models.list()
@@ -45,11 +46,12 @@ def generate_with_fallback(client, image, prompt):
     models_to_try = sorted(available, key=lambda x: ("lite" in x.lower(), "pro" in x.lower()))
     last_error = None
     for model_name in models_to_try:
+        st.toast(f"Пробвам с модел: {model_name}...")
         for attempt in range(2):
             try:
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=list((image, prompt)),
+                    contents=list((content_item, prompt)),
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=InvoiceData,
@@ -70,7 +72,7 @@ def generate_with_fallback(client, image, prompt):
 with st.sidebar:
     st.header("⚙️ Настройки")
     secret_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
-    api_key = st.text_input("Google Gemini API Key", value=secret_key, type="password", help="Вземете безплатен ключ от ://google.com")
+    api_key = st.text_input("Google Gemini API Key", value=secret_key, type="password")
     
     st.subheader("1. Номенклатура")
     nomen_file = st.file_uploader("Качете актуална номенклатура (CSV, XLS или XLSX)", type=["csv", "xls", "xlsx"])
@@ -89,20 +91,43 @@ with st.sidebar:
         df_nomen = pd.read_excel("nomenklatura.xlsx")
         st.info(f"Използва се локален nomenklatura.xlsx ({len(df_nomen)} артикула)")
 
-        st.subheader("2. Специални правила (Памет)")
+    st.subheader("2. Специални правила (Памет)")
     if os.path.exists("rules.txt"):
         with open("rules.txt", "r", encoding="utf-8") as f:
             default_rules = f.read()
         st.caption("✅ Заредени от rules.txt")
     else:
-        default_rules = (
-            "- Всички разфасовки 3л на Шато Карнобат влизат под Арт № 10.\n"
-            "- Всички сортове Вино Сайкъл 750мл влизат под Арт № 18.\n"
-            "- Трапезна вода Сердика липсва в номенклатурата -> остави Арт № празен ''.\n"
-            "- Ако артикулът е фактуриран на кутия/чувал (напр. 'кутия х 10бр.'), умножи количеството по бройките в кутията и раздели единичната цена.\n"
-            "- При бонус редове (100% отстъпка или 0.00 сума) единичната цена без ДДС е 0.0."
-        )
-    custom_rules = st.text_area("Правила за съответствия и изключения:", value=default_rules, height=200)
+        default_rules = ""
+    custom_rules = st.text_area("Правила за съответствия и изключения:", value=default_rules, height=160)
+
+    st.divider()
+    st.subheader("3. Връзка с I-CASH (Чернова)")
+    icash_url = st.text_input("I-CASH API URL", value="https://icash.bg")
+    icash_api_key = st.secrets.get("ICASH_API_KEY", "") if hasattr(st, "secrets") else ""
+    icash_secret = st.secrets.get("ICASH_SECRET_KEY", "") if hasattr(st, "secrets") else ""
+    icash_stock = st.secrets.get("ICASH_STOCK_ID", "") if hasattr(st, "secrets") else ""
+    icash_user = st.secrets.get("ICASH_USER_ID", "2") if hasattr(st, "secrets") else "2"
+
+    if st.button("🔌 Свържи се с I-CASH"):
+        if not (icash_api_key and icash_secret and icash_stock):
+            st.error("Липсват I-CASH ключовете в Secrets!")
+        else:
+            try:
+                client_ic = ICashClient(icash_url, icash_api_key, icash_secret, icash_stock, icash_user)
+                ok, info = client_ic.login()
+                if ok:
+                    st.session_state["icash_client"] = client_ic
+                    st.session_state["icash_stores"] = info.get("stores", {})
+                    st.session_state["icash_registers"] = info.get("cashRegisters", [])
+                    st.session_state["icash_suppliers"] = client_ic.get_suppliers()
+                    st.success("✅ Успешна връзка с I-CASH!")
+                else:
+                    st.error(f"Грешка при вход: {info}")
+            except Exception as e:
+                st.error(f"Грешка при връзка с {icash_url}: {e}")
+
+if "processed_docs" not in st.session_state:
+    st.session_state["processed_docs"] = []
 
 uploaded_images = st.file_uploader("Качете снимки или PDF на фактури", type=["jpg", "jpeg", "png", "webp", "pdf"], accept_multiple_files=True)
 
@@ -112,8 +137,9 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
     elif df_nomen is None:
         st.error("Моля, качете файла с номенклатурата в лявото меню!")
     elif not uploaded_images:
-        st.warning("Моля, качете поне една снимка на фактура!")
+        st.warning("Моля, качете поне една снимка или PDF на фактура!")
     else:
+        st.session_state["processed_docs"] = []
         df_clean = df_nomen.copy()
         df_clean['Арт №'] = df_clean['Арт №'].astype(str).str.replace(r'\.0$', '', regex=True)
         nomen_text = df_clean[['Арт №', 'Име на артикул', 'Баркод']].fillna('').to_csv(index=False)
@@ -122,11 +148,10 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
 
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
-                image = prepare_file(img_file)
-                
+                content_item = prepare_file(img_file)
                 prompt = f"""
                 Ти си експерт по складово заприхождаване.
-                Анализирай снимката на фактурата и напасни всеки ред към предоставената НОМЕНКЛАТУРА.
+                Анализирай документа и напасни всеки ред към предоставената НОМЕНКЛАТУРА.
                 Изчисли крайната единична цена БЕЗ ДДС (ако в колоната на фактурата цената е с ДДС, раздели я на 1.20; ако има отстъпка, приложи я).
                 
                 СПЕЦИАЛНИ ПРАВИЛА:
@@ -135,12 +160,9 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                 НОМЕНКЛАТУРА (Арт №, Име на артикул, Баркод):
                 {nomen_text}
                 """
-
                 try:
-                    response, used_model = generate_with_fallback(client, image, prompt)
+                    response, used_model = generate_with_fallback(client, content_item, prompt)
                     data = json.loads(response.text)
-                    st.subheader(f"📄 Фактура № {data['doc_number']} (Валута: {data['currency']}) — модел: {used_model}")
-                    
                     import_rows = []
                     for r in data['rows']:
                         qty = float(r['raw_qty'] * r['pieces_per_pack'])
@@ -163,23 +185,11 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                             "Най-добър до (само за доставка)": "",
                             "_Проверка (Фактура -> Номенклатура)": f"{r['doc_name']}  ➡️  {r.get('matched_nomen_name', '')}"
                         })
-                    
-                    df_full = pd.DataFrame(import_rows)
-                    edited_df = st.data_editor(df_full, num_rows="dynamic", key=f"ed_{img_file.name}", use_container_width=True)
-                    export_df = edited_df.drop(columns=["_Проверка (Фактура -> Номенклатура)"])
-
-                    output = io.BytesIO()
-                    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-                        export_df.to_excel(writer, index=False)
-                    
-                    st.download_button(
-                        label=f"⬇️ Изтегли Import_{data['doc_number']}.xlsx",
-                        data=output.getvalue(),
-                        file_name=f"Import_{data['doc_number']}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key=f"dl_{img_file.name}"
-                    )
-                    st.divider()
-
+                    st.session_state["processed_docs"].append({
+                        "file_name": img_file.name,
+                        "doc_number": data["doc_number"],
+                        "currency": data["currency"],
+                        "used_model": used_model,
+                        "df": pd.DataFrame(import_rows)
+                    })
                 except Exception as e:
-                    st.error(f"Грешка при обработка на {img_file.name}: {e}")
