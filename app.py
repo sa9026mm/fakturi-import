@@ -7,7 +7,9 @@ from PIL import Image
 import io
 import json
 import os
+import re
 import time
+from difflib import SequenceMatcher
 from icash_api import ICashClient
 
 st.set_page_config(page_title="Импорт на фактури", page_icon="🧾", layout="wide")
@@ -19,8 +21,6 @@ class InvoiceRow(BaseModel):
     raw_qty: float = Field(description="Количеството по фактура")
     pieces_per_pack: int = Field(default=1, description="Брой единични бройки в опаковка, ако е фактурирано на кутия/стекове/чувал. Иначе 1")
     unit_price_no_vat: float = Field(description="Крайна единична цена БЕЗ ДДС за 1 единична бройка след всички отстъпки. Ако на фактурата цената е с ДДС, раздели на 1.20. Ако е бонус/100% отстъпка -> 0.0")
-    matched_art_no: str = Field(description="Точният Арт № от предоставената номенклатура (само числото, без .0). Ако артикулът липсва в номенклатурата, остави празно ''")
-    matched_nomen_name: str = Field(default="", description="Името на артикула от номенклатурата за визуална проверка на екрана")
 
 class InvoiceData(BaseModel):
     doc_number: str = Field(description="Номер на фактурата или стоковата разписка")
@@ -37,11 +37,72 @@ def prepare_file(uploaded_file, max_size=1600):
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     return image
 
+def normalize_text(s):
+    s = str(s).lower()
+    s = re.sub(r'(\d+)\s*(мл|ml|л|l|гр|г|g|кг|kg|бр)', r'\1\2', s)
+    s = re.sub(r'[^а-яa-z0-9\s\.]', ' ', s)
+    return " ".join(s.split())
+
+def match_item_locally(doc_name, barcode, df_nomen, custom_rules):
+    name_norm = normalize_text(doc_name)
+    barcode_clean = re.sub(r'\D', '', str(barcode or ''))
+
+    # 1. Проверка на специалните правила от rules.txt
+    if "шато карнобат" in name_norm and ("3л" in name_norm or "3 l" in name_norm or "3.0" in name_norm):
+        return 10.0, "Правило: Шато Карнобат 3л (Арт № 10)"
+    if "сайкъл" in name_norm and ("750" in name_norm or "0.75" in name_norm):
+        return 18.0, "Правило: Вино Сайкъл 750мл (Арт № 18)"
+    if "сердика" in name_norm and "вода" in name_norm:
+        return None, "Правило: Липсва в номенклатурата"
+
+    for line in custom_rules.splitlines():
+        m = re.search(r'-(.+?)->.*?(\d+)', line)
+        if m:
+            kw = normalize_text(m.group(1))
+            if kw and kw in name_norm:
+                art = float(m.group(2))
+                return art, f"Правило от списъка (Арт № {int(art)})"
+
+    # 2. Точно търсене по баркод
+    if len(barcode_clean) >= 6 and 'Баркод' in df_nomen.columns:
+        bc_matches = df_nomen[df_nomen['_bc'] == barcode_clean]
+        if not bc_matches.empty:
+            row = bc_matches.iloc[0]
+            return float(row['_art']), f"[Баркод] {row['Име на артикул']}"
+
+    # 3. Умно сравнение по думи и сходство в името сред всички 3376 артикула
+    doc_tokens = set(name_norm.split())
+    if not doc_tokens:
+        return None, "Неразпознат"
+
+    best_score = 0.0
+    best_row = None
+
+    for _, row in df_nomen.iterrows():
+        nomen_norm = row['_norm']
+        nomen_tokens = row['_tokens']
+        if not nomen_tokens:
+            continue
+        common = len(doc_tokens & nomen_tokens)
+        if common == 0:
+            continue
+        token_score = common / max(len(doc_tokens), len(nomen_tokens))
+        seq_score = SequenceMatcher(None, name_norm, nomen_norm).ratio()
+        score = 0.6 * token_score + 0.4 * seq_score
+        if score > best_score:
+            best_score = score
+            best_row = row
+
+    if best_row is not None and best_score >= 0.48:
+        return float(best_row['_art']), f"[{int(best_score*100)}%] {best_row['Име на артикул']}"
+
+    return None, "❌ Не е намерен в номенклатурата"
+
 def generate_with_fallback(client, content_item, prompt):
-    models_to_try = ["gemini-3.1-flash-lite", "gemini-2.5-flash"]
+    models_to_try = ["gemini-2.5-flash", "gemini-3.1-flash-lite"]
     last_error = None
     for model_name in models_to_try:
-        st.toast(f"Пробвам с модел: {model_name}...")
+        st.toast(f"Разчитам фактурата с {model_name}...")
         for attempt in range(2):
             try:
                 response = client.models.generate_content(
@@ -58,7 +119,7 @@ def generate_with_fallback(client, content_item, prompt):
                 last_error = e
                 err_str = str(e)
                 if "503" in err_str or "429" in err_str or "overloaded" in err_str.lower() or "demand" in err_str.lower():
-                    time.sleep(3)
+                    time.sleep(2)
                     continue
                 else:
                     break
@@ -97,7 +158,7 @@ with st.sidebar:
 
     st.divider()
     st.subheader("3. Връзка с I-CASH (Чернова)")
-    icash_url = st.text_input("I-CASH API URL", value="https://v4.icash.bg/clientapi/v1")
+    icash_url = st.text_input("I-CASH API URL", value="https://icash.bg")
     icash_api_key = st.secrets.get("ICASH_API_KEY", "") if hasattr(st, "secrets") else ""
     icash_secret = st.secrets.get("ICASH_SECRET_KEY", "") if hasattr(st, "secrets") else ""
     icash_stock = st.secrets.get("ICASH_STOCK_ID", "") if hasattr(st, "secrets") else ""
@@ -136,107 +197,17 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
     else:
         st.session_state["processed_docs"] = []
         df_clean = df_nomen.copy()
-        df_clean['Арт №'] = df_clean['Арт №'].astype(str).str.replace(r'\.0$', '', regex=True)
-        nomen_text = df_clean[['Арт №', 'Име на артикул', 'Баркод']].fillna('').to_csv(index=False)
+        df_clean['_art'] = pd.to_numeric(df_clean['Арт №'], errors='coerce')
+        df_clean = df_clean.dropna(subset=['_art'])
+        df_clean['_bc'] = df_clean['Баркод'].fillna('').astype(str).str.replace(r'\D', '', regex=True)
+        df_clean['_norm'] = df_clean['Име на артикул'].fillna('').apply(normalize_text)
+        df_clean['_tokens'] = df_clean['_norm'].apply(lambda x: set(x.split()))
 
         client = genai.Client(api_key=api_key)
 
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
                 content_item = prepare_file(img_file)
-                prompt = f"""
-                Ти си експерт по складово заприхождаване.
-                Анализирай документа и напасни всеки ред към предоставената НОМЕНКЛАТУРА.
-                Изчисли крайната единична цена БЕЗ ДДС (ако в колоната на фактурата цената е с ДДС, раздели я на 1.20; ако има отстъпка, приложи я).
-                
-                СПЕЦИАЛНИ ПРАВИЛА:
-                {custom_rules}
-                
-                НОМЕНКЛАТУРА (Арт №, Име на артикул, Баркод):
-                {nomen_text}
-                """
-                try:
-                    response, used_model = generate_with_fallback(client, content_item, prompt)
-                    data = json.loads(response.text)
-                    import_rows = []
-                    for r in data['rows']:
-                        qty = float(r.get('raw_qty', 1)) * float(r.get('pieces_per_pack', 1))
-                        price_no_vat = round(float(r['unit_price_no_vat']), 4)
-                        price_with_vat = round(price_no_vat * 1.20, 4)
-                        art_no = float(r['matched_art_no']) if str(r.get('matched_art_no', '')).strip().isdigit() else None
-                        
-                        import_rows.append({
-                            "Артикул": "",
-                            "Баркод": r.get('barcode', ''),
-                            "Kоличество": qty,
-                            "Доставна цена с ДДС": price_with_vat,
-                            "Доставна цена без ДДС": price_no_vat,
-                            "Валута": data['currency'],
-                            "Артикулен номер": art_no,
-                            "Данъчна група": "",
-                            "Мерна ед.": "",
-                            "Референтен номер на операцията": "",
-                            "Партида": "",
-                            "Най-добър до (само за доставка)": "",
-                            "_Проверка (Фактура -> Номенклатура)": f"{r['doc_name']}  ➡️  {r.get('matched_nomen_name', '')}"
-                        })
-                    st.session_state["processed_docs"].append({
-                        "file_name": img_file.name,
-                        "doc_number": data["doc_number"],
-                        "currency": data["currency"],
-                        "used_model": used_model,
-                        "df": pd.DataFrame(import_rows)
-                    })
-                except Exception as e:
-                    st.error(f"Грешка при обработка на {img_file.name}: {e}")
-
-for idx, doc in enumerate(st.session_state["processed_docs"]):
-    st.subheader(f"📄 Фактура № {doc['doc_number']} (Валута: {doc['currency']}) — модел: {doc['used_model']}")
-    edited_df = st.data_editor(doc["df"], num_rows="dynamic", key=f"ed_{idx}_{doc['file_name']}", use_container_width=True)
-    export_df = edited_df.drop(columns=["_Проверка (Фактура -> Номенклатура)"])
-
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        export_df.to_excel(writer, index=False)
-    
-    st.download_button(
-        label=f"⬇️ Изтегли Import_{doc['doc_number']}.xlsx",
-        data=output.getvalue(),
-        file_name=f"Import_{doc['doc_number']}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"dl_{idx}_{doc['file_name']}"
-    )
-
-    if "icash_client" in st.session_state:
-        with st.expander(f"📤 Изпрати Фактура {doc['doc_number']} като ЧЕРНОВА в I-CASH", expanded=True):
-            stores = st.session_state.get("icash_stores", {})
-            registers = st.session_state.get("icash_registers", [])
-            suppliers = st.session_state.get("icash_suppliers", [])
-
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                store_id = st.selectbox("Обект / Склад", options=list(stores.keys()), format_func=lambda k: f"{k} - {stores[k]}", key=f"st_{idx}")
-            with col2:
-                reg_opts = [r["id"] for r in registers]
-                reg_map = {r["id"]: r["value"] for r in registers}
-                reg_id = st.selectbox("Каса / Устройство", options=reg_opts, format_func=lambda k: f"{k} - {reg_map.get(k, '')}", key=f"rg_{idx}")
-            with col3:
-                sup_opts = [None] + [s["ContragentID"] for s in suppliers]
-                sup_map = {s["ContragentID"]: s["ContragentName"] for s in suppliers}
-                sup_id = st.selectbox("Доставчик (по избор)", options=sup_opts, format_func=lambda k: "Без избран доставчик" if k is None else f"{sup_map.get(k, '')}", key=f"sp_{idx}")
-
-            if st.button(f"🚀 Запиши като ЧЕРНОВА в I-CASH", key=f"send_{idx}"):
-                ok, res = st.session_state["icash_client"].create_draft_delivery(
-                    store_id=store_id,
-                    cash_register_id=reg_id,
-                    contragent_id=sup_id,
-                    doc_number=doc["doc_number"],
-                    rows=edited_df.to_dict(orient="records")
-                )
-                if ok:
-                    st.success(f"✅ Създадена е чернова на доставка № {res['OperationID']} в I-CASH! Добавени редове: {res['added_count']}.")
-                    if res["skipped"]:
-                        st.warning("Пропуснати редове (без Арт №): " + ", ".join(res["skipped"]))
-                else:
-                    st.error(res)
-    st.divider()
+                prompt = """
+                Ти си експерт по OCR и разчитане на търговски фактури и стокови разписки.
+                Извлечи ВСИЧКИ редове с артикули от документа, номера на документа и валутата (EUR или BGN).
