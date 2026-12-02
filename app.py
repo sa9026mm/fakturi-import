@@ -38,12 +38,7 @@ def prepare_file(uploaded_file, max_size=1600):
     return image
 
 def generate_with_fallback(client, content_item, prompt):
-    available = [
-        m.name.replace("models/", "")
-        for m in client.models.list()
-        if "gemini" in m.name and ("flash" in m.name.lower() or "pro" in m.name.lower()) and "image" not in m.name.lower() and "audio" not in m.name.lower()
-    ]
-    models_to_try = sorted(available, key=lambda x: ("lite" in x.lower(), "pro" in x.lower()))
+    models_to_try = ["gemini-3.1-flash-lite", "gemini-2.5-flash"]
     last_error = None
     for model_name in models_to_try:
         st.toast(f"Пробвам с модел: {model_name}...")
@@ -194,3 +189,7 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                     })
                 except Exception as e:
                     st.error(f"Грешка при обработка на {img_file.name}: {e}")
+
+for idx, doc in enumerate(st.session_state["processed_docs"]):
+    st.subheader(f"📄 Фактура № {doc['doc_number']} (Валута: {doc['currency']}) — модел: {doc['used_model']}")
+    edited_df = st.data_editor(doc["df"], num_rows="dynamic", key=f"ed_{idx}_{doc['file_name']}", use_container_width=True)
