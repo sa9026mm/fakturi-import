@@ -48,7 +48,7 @@ class ICashClient:
             return True, res["data"]
         return False, res.get("error_message", "Грешка при вход в I-CASH")
 
-        def get_suppliers(self):
+    def get_suppliers(self):
         res = self._post("get-contragents", {"count": 100})
         if res.get("status") == 1:
             data = res.get("data", {})
@@ -56,7 +56,6 @@ class ICashClient:
                 return data
             return data.get("Data", data.get("data", []))
         return []
-
 
     def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows):
         op_params = {
