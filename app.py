@@ -207,5 +207,5 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
 
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
-                content_item = prepare_file(img_file)
-                prompt = "Ти си експерт по OCR и разчитане на търговски фактури и стокови разписки.Извлечи ВСИЧКИ редове с артикули от документа, номера на документа и валутата (EUR или BGN).
+                content_item = prepare_file(img_file)  
+                prompt = "Extract all invoice items, document number, and currency (EUR or BGN)."
