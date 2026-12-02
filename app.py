@@ -193,3 +193,4 @@ if st.button("🚀 Генерирай файлове за импорт", type="p
                         "df": pd.DataFrame(import_rows)
                     })
                 except Exception as e:
+                    st.error(f"Грешка при обработка на {img_file.name}: {e}")
