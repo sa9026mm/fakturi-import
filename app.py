@@ -107,7 +107,7 @@ def generate_with_fallback(client, contents_list, schema):
     models_to_try = ["gemini-3-flash-preview", "gemini-3.1-flash-lite"]
     last_error = None
     for model_name in models_to_try:
-        for attempt in range(2):
+        for attempt in range(5):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -123,7 +123,7 @@ def generate_with_fallback(client, contents_list, schema):
                 last_error = e
                 err_str = str(e)
                 if "503" in err_str or "429" in err_str or "overloaded" in err_str.lower() or "demand" in err_str.lower():
-                    time.sleep(2)
+                    time.sleep(4)
                     continue
                 else:
                     break
