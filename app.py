@@ -234,7 +234,7 @@ uploaded_images = st.file_uploader("Качете снимки или PDF на ф
 
 if st.button("Генерирай файлове за импорт", type="primary"):
         if not api_key:
-                st.error("Моля, въведете вашия Gemini API Key в лявото меню!")
+        st.error("Моля, въведете вашия Gemini API Key в лявото меню!")
     elif df_nomen is None:
         st.error("Моля, качете файла с номенклатурата в лявото меню!")
     elif not uploaded_images:
