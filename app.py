@@ -104,7 +104,7 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
     return None, None
 
 def generate_with_fallback(client, contents_list, schema):
-    models_to_try = ["gemini-3.1-flash-lite", "gemini-3-flash"]
+    models_to_try = ["gemini-3.1-flash-lite", "gemini-3-flash-preview"]
     last_error = None
     for model_name in models_to_try:
         for attempt in range(2):
