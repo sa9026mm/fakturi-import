@@ -292,7 +292,7 @@ for idx, doc in enumerate(st.session_state["processed_docs"]):
             st.markdown("**Бързо търсене в номенклатурата и запомняне занапред:**")
             c1, c2, c3 = st.columns([2, 3, 1.3])
             row_labels = [f"Ред {i+1}: {doc['df'].at[i, '_raw_doc_name']}" for i in range(len(doc["df"]))]
-                        with c1:
+                with c1:
                 sel_row_label = st.selectbox("1. Избери ред от фактурата", options=row_labels, key=f"sel_row_{idx}")
             with c2:
                 sel_nomen_label = st.selectbox("2. Търси по име или Арт No", options=nomen_options, index=None, placeholder="Напиши част от име или номер...", key=f"sel_nom_{idx}")
