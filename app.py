@@ -231,3 +231,6 @@ if df_nomen is not None:
         nomen_lookup[label] = (float(art_int), nm)
 
 uploaded_images = st.file_uploader("Качете снимки или PDF на фактури", type=["jpg", "jpeg", "png", "webp", "pdf"], accept_multiple_files=True)
+
+if st.button("Генерирай файлове за импорт", type="primary"):
+    if not api_key:
