@@ -292,4 +292,61 @@ for idx, doc in enumerate(st.session_state["processed_docs"]):
             st.markdown("**Бързо търсене в номенклатурата и запомняне занапред:**")
             c1, c2, c3 = st.columns([2, 3, 1.3])
             row_labels = [f"Ред {i+1}: {doc['df'].at[i, '_raw_doc_name']}" for i in range(len(doc["df"]))]
-            with c1:
+                        with c1:
+                sel_row_label = st.selectbox("1. Избери ред от фактурата", options=row_labels, key=f"sel_row_{idx}")
+            with c2:
+                sel_nomen_label = st.selectbox("2. Търси по име или Арт No", options=nomen_options, index=None, placeholder="Напиши част от име или номер...", key=f"sel_nom_{idx}")
+            with c3:
+                st.write("")
+                st.write("")
+                if st.button("Приложи и запомни", key=f"apply_mem_{idx}", use_container_width=True):
+                    if sel_nomen_label:
+                        r_i = row_labels.index(sel_row_label)
+                        chosen_art, chosen_name = nomen_lookup[sel_nomen_label]
+                        raw_doc = doc["df"].at[r_i, "_raw_doc_name"]
+                        doc["df"].at[r_i, "Артикулен номер"] = chosen_art
+                        doc["df"].at[r_i, "_Проверка (Фактура -> Номенклатура)"] = f"{raw_doc} -> [Запомнено] {chosen_name}"
+                        new_rule = f"- {raw_doc} -> влиза под Арт № {int(chosen_art)}"
+                        try:
+                            with open("rules.txt", "a", encoding="utf-8") as f:
+                                f.write("\n" + new_rule)
+                        except Exception:
+                            pass
+                        st.session_state["pending_rule"] = new_rule
+                        st.rerun()
+
+    display_df = doc["df"].drop(columns=["_raw_doc_name"], errors="ignore")
+    edited_df = st.data_editor(display_df, num_rows="dynamic", key=f"ed_{idx}_{doc['file_name']}", use_container_width=True)
+    export_df = edited_df.drop(columns=["_Проверка (Фактура -> Номенклатура)"], errors="ignore")
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        export_df.to_excel(writer, index=False)
+    st.download_button(f"Изтегли Import_{doc['doc_number']}.xlsx", data=output.getvalue(), file_name=f"Import_{doc['doc_number']}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"dl_{idx}_{doc['file_name']}")
+
+    if "icash_client" in st.session_state:
+        with st.expander(f"Изпрати Фактура {doc['doc_number']} като ЧЕРНОВА в I-CASH", expanded=True):
+            stores = st.session_state.get("icash_stores", {})
+            registers = st.session_state.get("icash_registers", [])
+            suppliers = st.session_state.get("icash_suppliers", [])
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                store_id = st.selectbox("Обект / Склад", options=list(stores.keys()), format_func=lambda k: f"{k} - {stores[k]}", key=f"st_{idx}")
+            with col2:
+                reg_opts = [r["id"] for r in registers]
+                reg_map = {r["id"]: r["value"] for r in registers}
+                reg_id = st.selectbox("Каса / Устройство", options=reg_opts, format_func=lambda k: f"{k} - {reg_map.get(k, '')}", key=f"rg_{idx}")
+            with col3:
+                sup_opts = [None] + [s["ContragentID"] for s in suppliers]
+                sup_map = {s["ContragentID"]: s["ContragentName"] for s in suppliers}
+                sup_id = st.selectbox("Доставчик (по избор)", options=sup_opts, format_func=lambda k: "Без избран доставчик" if k is None else f"{sup_map.get(k, '')}", key=f"sp_{idx}")
+
+            if st.button(f"Запиши като ЧЕРНОВА в I-CASH", key=f"send_{idx}"):
+                ok, res = st.session_state["icash_client"].create_draft_delivery(store_id=store_id, cash_register_id=reg_id, contragent_id=sup_id, doc_number=doc["doc_number"], rows=edited_df.to_dict(orient="records"))
+                if ok:
+                    st.success(f"Създадена е чернова на доставка No {res['OperationID']} в I-CASH! Добавени редове: {res['added_count']}.")
+                    if res["skipped"]:
+                        st.warning("Пропуснати редове (без Арт No): " + ", ".join(res["skipped"]))
+                else:
+                    st.error(res)
+    st.divider()
