@@ -12,14 +12,14 @@ import time
 from difflib import SequenceMatcher
 from icash_api import ICashClient
 
-st.set_page_config(page_title="Импорт на фактури", page_icon="🧾", layout="wide")
-st.title("🧾 Автоматичен импорт на фактури в 12-колонен шаблон")
+st.set_page_config(page_title="Импорт на фактури", layout="wide")
+st.title("Автоматичен импорт на фактури в 12-колонен шаблон")
 
 class InvoiceRow(BaseModel):
     doc_name: str = Field(description="Exact product name from the invoice")
     barcode: str = Field(default="", description="Barcode/EAN if printed on invoice, otherwise empty")
     raw_qty: float = Field(description="Quantity on the invoice")
-    pieces_per_pack: int = Field(default=1, description="Pieces per pack ONLY if billed by box/pack and price is per box (e.g. 'кутия х 10бр'). If price is for 1 bottle/piece, return 1.")
+    pieces_per_pack: int = Field(default=1, description="Pieces per pack ONLY if billed by box/pack and price is per box. If price is for 1 bottle/piece, return 1.")
     unit_price_no_vat: float = Field(description="Final unit price WITHOUT VAT for 1 single piece after all discounts. All prices in these invoices are WITHOUT VAT, so NEVER divide by 1.20. Return 0.0 if bonus/free.")
 
 class InvoiceData(BaseModel):
@@ -104,12 +104,12 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
             kw_norm = normalize_text(m.group(1))
             if (kw_raw and kw_raw in raw_lower) or (kw_norm and kw_norm in name_norm):
                 art = float(m.group(2))
-                return art, f"[Правило] Арт № {int(art)}"
+                return art, f"[Правило] Арт No {int(art)}"
 
     if "шато карнобат" in name_norm and ("3л" in name_norm or "3 l" in name_norm):
-        return 10.0, "[Правило] Шато Карнобат 3л (Арт № 10)"
+        return 10.0, "[Правило] Шато Карнобат 3л (Арт No 10)"
     if "сайкъл" in name_norm and ("750" in name_norm or "0.75" in name_norm):
-        return 18.0, "[Правило] Вино Сайкъл 750мл (Арт № 18)"
+        return 18.0, "[Правило] Вино Сайкъл 750мл (Арт No 18)"
 
     if len(barcode_clean) >= 6 and '_bc' in df_nomen.columns:
         bc_matches = df_nomen[df_nomen['_bc'] == barcode_clean]
@@ -151,7 +151,7 @@ if "pending_rule" in st.session_state:
     st.session_state["rules_text"] = (cur_r.rstrip() + "\n" + new_r).strip()
 
 with st.sidebar:
-    st.header("⚙️ Настройки")
+    st.header("Настройки")
     secret_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
     api_key = st.text_input("Google Gemini API Key", value=secret_key, type="password")
     
@@ -182,7 +182,7 @@ with st.sidebar:
 
     custom_rules = st.text_area("Правила за съответствия и изключения:", key="rules_text", height=160)
     st.download_button(
-        label="📥 Изтегли обновения rules.txt",
+        label="Изтегли обновения rules.txt",
         data=custom_rules.encode("utf-8"),
         file_name="rules.txt",
         mime="text/plain"
@@ -196,7 +196,7 @@ with st.sidebar:
     icash_stock = st.secrets.get("ICASH_STOCK_ID", "") if hasattr(st, "secrets") else ""
     icash_user = st.secrets.get("ICASH_USER_ID", "2") if hasattr(st, "secrets") else "2"
 
-    if st.button("🔌 Свържи се с I-CASH"):
+    if st.button("Свържи се с I-CASH"):
         if not (icash_api_key and icash_secret and icash_stock):
             st.error("Липсват I-CASH ключовете в Secrets!")
         else:
@@ -208,7 +208,7 @@ with st.sidebar:
                     st.session_state["icash_stores"] = info.get("stores", {})
                     st.session_state["icash_registers"] = info.get("cashRegisters", [])
                     st.session_state["icash_suppliers"] = client_ic.get_suppliers()
-                    st.success("✅ Успешна връзка с I-CASH!")
+                    st.success("Успешна връзка с I-CASH!")
                 else:
                     st.error(f"Грешка при вход: {info}")
             except Exception as e:
@@ -226,10 +226,8 @@ if df_nomen is not None:
     for _, r in df_tmp.iterrows():
         art_int = int(r['_art'])
         nm = str(r['Име на артикул']).strip()
-        label = f"{art_int} — {nm}"
+        label = f"{art_int} - {nm}"
         nomen_options.append(label)
         nomen_lookup[label] = (float(art_int), nm)
 
 uploaded_images = st.file_uploader("Качете снимки или PDF на фактури", type=["jpg", "jpeg", "png", "webp", "pdf"], accept_multiple_files=True)
-
-if st.button("🚀 Генерирай файлове за импорт", type="primary"):
