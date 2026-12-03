@@ -228,7 +228,7 @@ if st.button("Генерирай файлове за импорт", type="primar
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
                 content_item = prepare_file(img_file)
-                prompt = "Extract all product rows from this Bulgarian invoice or delivery note. IMPORTANT: All unit prices on these invoices are ALWAYS WITHOUT VAT, so NEVER divide the unit price by 1.20. Return doc_number, currency (EUR or BGN), and for each row: exact doc_name, barcode if present, raw_qty, pieces_per_pack (1 unless billed by box where price is per box), and unit_price_no_vat."
+                            prompt = "Extract all product rows from this Bulgarian invoice or delivery note (including 0.00 bonus rows). CRITICAL RULES: 1) If an item is billed per pack/crate (e.g. 'X6', 'X12', 'X24', 'стек', 'каса', 'кутия') and the invoice quantity is number of packs while the unit price is for the whole pack, set pieces_per_pack = 6 (or 12/24) and divide the pack price by pieces_per_pack to get unit_price_no_vat for 1 SINGLE bottle/piece! (If invoice qty is already single bottles and price is per single bottle, set pieces_per_pack = 1). 2) Always take the FINAL unit price AFTER trade discounts (след отстъпка), NEVER before discount. 3) All prices are WITHOUT VAT, so NEVER divide by 1.20. Return doc_number, currency (EUR or BGN), and rows."
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
                     data = json.loads(response.text)
