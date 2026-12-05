@@ -109,7 +109,7 @@ def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
     if not suppliers_list:
         return None
     eik_clean = re.sub(r'\D', '', str(extracted_eik or ''))
-        known_eiks = {
+    known_eiks = {
         "131039504": "експрес логистика",
         "121010539": "кока-кола",
     }
