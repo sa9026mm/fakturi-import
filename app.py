@@ -23,6 +23,7 @@ class InvoiceRow(BaseModel):
     unit_price_no_vat: float = Field(description="Final unit price WITHOUT VAT for 1 single piece after all discounts. All prices in these invoices are WITHOUT VAT, so NEVER divide by 1.20. Return 0.0 if bonus/free.")
 
 class InvoiceData(BaseModel):
+    supplier_eik: str = Field(default="", description="9-digit EIK / Bulstat of the supplier (ЕИК на доставчика), NOT the buyer")
     doc_number: str = Field(description="Invoice or delivery note number")
     supplier_name: str = Field(default="", description="Supplier / issuer company name from the invoice (Доставчик / Изпълнител), NOT the buyer СТЕО 17")
     currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN'")
@@ -104,8 +105,16 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
             return float(row['_art']), f"[Баркод] {row['Име на артикул']}"
     return None, None
 
-def find_best_supplier(extracted_name, suppliers_list):
-    if not extracted_name or not suppliers_list:
+def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
+    if not suppliers_list:
+        return None
+    eik_clean = re.sub(r'\D', '', str(extracted_eik or ''))
+    if len(eik_clean) >= 9:
+        for s in suppliers_list:
+            s_eik = re.sub(r'\D', '', str(s.get("Bulstat", "") or s.get("EIK", "") or s.get("ContragentBulstat", "")))
+            if s_eik and eik_clean in s_eik:
+                return s.get("ContragentID")
+    if not extracted_name:
         return None
     ext_clean = re.sub(r'\b(еоод|оод|ад|еад|ет|сд|кд|ltd|eood|ood)\b', '', str(extracted_name).lower())
     ext_tokens = set(re.sub(r'[^а-яa-z0-9\s]', ' ', ext_clean).split())
@@ -120,7 +129,7 @@ def find_best_supplier(extracted_name, suppliers_list):
         common = len(ext_tokens & s_tokens) / max(len(ext_tokens), len(s_tokens)) if ext_tokens else 0
         seq = SequenceMatcher(None, ext_clean.strip(), s_clean.strip()).ratio()
         score = 0.6 * common + 0.4 * seq
-        if score > best_score and score >= 0.45:
+        if score > best_score and score >= 0.30:
             best_score = score
             best_id = s.get("ContragentID")
     return best_id
@@ -299,7 +308,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                             "_raw_doc_name": r.get('doc_name', '')
                         })
                     st.session_state["processed_docs"].append({
-                        "file_name": img_file.name, "doc_number": data.get("doc_number", "0000"), "supplier_name": data.get("supplier_name", ""),
+                        "file_name": img_file.name, "doc_number": data.get("doc_number", "0000"), "supplier_name": data.get("supplier_name", ""), "supplier_eik": data.get("supplier_eik", ""),
                         "currency": data.get("currency", "EUR"), "used_model": used_model,
                         "df": pd.DataFrame(import_rows)
                     })
@@ -360,7 +369,7 @@ for idx, doc in enumerate(st.session_state["processed_docs"]):
             with col3:
                 sup_opts = [None] + [s["ContragentID"] for s in suppliers]
                 sup_map = {s["ContragentID"]: s["ContragentName"] for s in suppliers}
-                auto_sup_id = find_best_supplier(doc.get("supplier_name", ""), suppliers)
+                auto_sup_id = find_best_supplier(doc.get("supplier_name", ""), doc.get("supplier_eik", ""), suppliers)
                 default_sup_idx = sup_opts.index(auto_sup_id) if auto_sup_id in sup_opts else 0
                 sup_id = st.selectbox("Доставчик (автоматично или по избор)", options=sup_opts, index=default_sup_idx, format_func=lambda k: "Без избран доставчик" if k is None else f"{sup_map.get(k, '')}", key=f"sp_{idx}")
 
