@@ -24,6 +24,7 @@ class InvoiceRow(BaseModel):
 
 class InvoiceData(BaseModel):
     doc_number: str = Field(description="Invoice or delivery note number")
+    supplier_name: str = Field(default="", description="Supplier / issuer company name from the invoice (Доставчик / Изпълнител), NOT the buyer СТЕО 17")
     currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN'")
     rows: list[InvoiceRow]
 
@@ -103,6 +104,26 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
             return float(row['_art']), f"[Баркод] {row['Име на артикул']}"
     return None, None
 
+def find_best_supplier(extracted_name, suppliers_list):
+    if not extracted_name or not suppliers_list:
+        return None
+    ext_clean = re.sub(r'\b(еоод|оод|ад|еад|ет|сд|кд|ltd|eood|ood)\b', '', str(extracted_name).lower())
+    ext_tokens = set(re.sub(r'[^а-яa-z0-9\s]', ' ', ext_clean).split())
+    best_id = None
+    best_score = 0.0
+    for s in suppliers_list:
+        s_name = str(s.get("ContragentName", ""))
+        s_clean = re.sub(r'\b(еоод|оод|ад|еад|ет|сд|кд|ltd|eood|ood)\b', '', s_name.lower())
+        s_tokens = set(re.sub(r'[^а-яa-z0-9\s]', ' ', s_clean).split())
+        if not s_tokens:
+            continue
+        common = len(ext_tokens & s_tokens) / max(len(ext_tokens), len(s_tokens)) if ext_tokens else 0
+        seq = SequenceMatcher(None, ext_clean.strip(), s_clean.strip()).ratio()
+        score = 0.6 * common + 0.4 * seq
+        if score > best_score and score >= 0.45:
+            best_score = score
+            best_id = s.get("ContragentID")
+    return best_id
 def generate_with_fallback(client, contents_list, schema):
     models_to_try = ["gemini-3.1-flash-lite", "gemini-3-flash-preview"]
     last_error = None
@@ -228,7 +249,7 @@ if st.button("Генерирай файлове за импорт", type="primar
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
                 content_item = prepare_file(img_file)
-                prompt = "Extract all product rows from this Bulgarian invoice or receipt. CRITICAL RULES: 1) Always calculate unit_price_no_vat from the FINAL net line total AFTER trade discount ('TO', 'TO1', 'ТО', 'отстъпка', shown after '=' like '= 30.21€' or '= 69.96€') divided by raw_qty (for example: if '2.0 CT.X 36.67', 'TO1 3.38', '= 69.96', then unit_price_no_vat = 69.96 / 2.0 = 34.98; if '16.0 EA.X 3.166', 'TO1 1.84', '= 48.88', then unit_price_no_vat = 48.88 / 16.0 = 3.055). NEVER use the pre-discount price after 'X' or the retail banderol price at the start of the line! 2) Set pieces_per_pack = 1 when quantity is in CT or EA as billed. 3) All prices are WITHOUT VAT, so NEVER divide by 1.20. Return doc_number, currency (EUR or BGN), and rows."
+                prompt = "Extract all product rows from this Bulgarian invoice or receipt. CRITICAL RULES: 1) Always calculate unit_price_no_vat from the FINAL net line total AFTER trade discount ('TO', 'TO1', 'ТО', 'отстъпка', shown after '=' like '= 30.21€' or '= 69.96€') divided by raw_qty (for example: if '2.0 CT.X 36.67', 'TO1 3.38', '= 69.96', then unit_price_no_vat = 69.96 / 2.0 = 34.98; if '16.0 EA.X 3.166', 'TO1 1.84', '= 48.88', then unit_price_no_vat = 48.88 / 16.0 = 3.055). NEVER use the pre-discount price after 'X' or the retail banderol price at the start of the line! 2) Set pieces_per_pack = 1 when quantity is in CT or EA as billed. 3) All prices are WITHOUT VAT, so NEVER divide by 1.20. Return doc_number, supplier_name (the seller/issuer company name, e.g. Кока-Кола Хеленик, Експрес Логистика, NOT the buyer СТЕО 17), currency (EUR or BGN), and rows."
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
                     data = json.loads(response.text)
@@ -278,7 +299,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                             "_raw_doc_name": r.get('doc_name', '')
                         })
                     st.session_state["processed_docs"].append({
-                        "file_name": img_file.name, "doc_number": data.get("doc_number", "0000"),
+                        "file_name": img_file.name, "doc_number": data.get("doc_number", "0000"), "supplier_name": data.get("supplier_name", ""),
                         "currency": data.get("currency", "EUR"), "used_model": used_model,
                         "df": pd.DataFrame(import_rows)
                     })
@@ -339,7 +360,9 @@ for idx, doc in enumerate(st.session_state["processed_docs"]):
             with col3:
                 sup_opts = [None] + [s["ContragentID"] for s in suppliers]
                 sup_map = {s["ContragentID"]: s["ContragentName"] for s in suppliers}
-                sup_id = st.selectbox("Доставчик (по избор)", options=sup_opts, format_func=lambda k: "Без избран доставчик" if k is None else f"{sup_map.get(k, '')}", key=f"sp_{idx}")
+                auto_sup_id = find_best_supplier(doc.get("supplier_name", ""), suppliers)
+                default_sup_idx = sup_opts.index(auto_sup_id) if auto_sup_id in sup_opts else 0
+                sup_id = st.selectbox("Доставчик (автоматично или по избор)", options=sup_opts, index=default_sup_idx, format_func=lambda k: "Без избран доставчик" if k is None else f"{sup_map.get(k, '')}", key=f"sp_{idx}")
 
             if st.button(f"Запиши като ЧЕРНОВА в I-CASH", key=f"send_{idx}"):
                 ok, res = st.session_state["icash_client"].create_draft_delivery(store_id=store_id, cash_register_id=reg_id, contragent_id=sup_id, doc_number=doc["doc_number"], rows=edited_df.to_dict(orient="records"))
