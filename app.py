@@ -109,6 +109,14 @@ def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
     if not suppliers_list:
         return None
     eik_clean = re.sub(r'\D', '', str(extracted_eik or ''))
+        known_eiks = {
+        "131039504": "експрес логистика",
+        "121010539": "кока-кола",
+    }
+    for k_eik, k_kw in known_eiks.items():
+        if k_eik in eik_clean:
+            extracted_name = k_kw
+            break
     if len(eik_clean) >= 9:
         for s in suppliers_list:
             s_eik = re.sub(r'\D', '', str(s.get("Bulstat", "") or s.get("EIK", "") or s.get("ContragentBulstat", "")))
@@ -258,7 +266,7 @@ if st.button("Генерирай файлове за импорт", type="primar
         for img_file in uploaded_images:
             with st.spinner(f"Обработка на {img_file.name}..."):
                 content_item = prepare_file(img_file)
-                prompt = "Extract all product rows from this Bulgarian invoice or receipt. CRITICAL RULES: 1) Always calculate unit_price_no_vat from the FINAL net line total AFTER trade discount ('TO', 'TO1', 'ТО', 'отстъпка', shown after '=' like '= 30.21€' or '= 69.96€') divided by raw_qty (for example: if '2.0 CT.X 36.67', 'TO1 3.38', '= 69.96', then unit_price_no_vat = 69.96 / 2.0 = 34.98; if '16.0 EA.X 3.166', 'TO1 1.84', '= 48.88', then unit_price_no_vat = 48.88 / 16.0 = 3.055). NEVER use the pre-discount price after 'X' or the retail banderol price at the start of the line! 2) Set pieces_per_pack = 1 when quantity is in CT or EA as billed. 3) All prices are WITHOUT VAT, so NEVER divide by 1.20. Return doc_number, supplier_name (the seller/issuer company name, e.g. Кока-Кола Хеленик, Експрес Логистика, NOT the buyer СТЕО 17), currency (EUR or BGN), and rows."
+                prompt = "Extract all product rows from this Bulgarian invoice or receipt. CRITICAL RULES: 1) Always calculate unit_price_no_vat from the FINAL net line total AFTER trade discount ('TO', 'TO1', 'ТО', 'отстъпка', shown after '=' like '= 30.21€' or '= 69.96€') divided by raw_qty (for example: if '2.0 CT.X 36.67', 'TO1 3.38', '= 69.96', then unit_price_no_vat = 69.96 / 2.0 = 34.98; if '16.0 EA.X 3.166', 'TO1 1.84', '= 48.88', then unit_price_no_vat = 48.88 / 16.0 = 3.055). NEVER use the pre-discount price after 'X' or the retail banderol price at the start of the line! 2) Set pieces_per_pack = 1 when quantity is in CT or EA as billed. 3) All prices are WITHOUT VAT, so NEVER divide by 1.20. Return doc_number, supplier_name (the seller/issuer company name, e.g. Кока-Кола Хеленик, Експрес Логистика, NOT the buyer СТЕО 17), supplier_eik (9-digit EIK/Bulstat of the seller, NOT the buyer), and rows."
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
                     data = json.loads(response.text)
