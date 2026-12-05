@@ -108,7 +108,7 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
 def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
     if not suppliers_list:
         return None
-      eik_clean = re.sub(r'\D', '', str(extracted_eik or ''))
+    eik_clean = re.sub(r'\D', '', str(extracted_eik or ''))
     if len(eik_clean) >= 9 and os.path.exists("contragents.xls.xls"):
         try:
             df_c = pd.read_excel("contragents.xls.xls")
