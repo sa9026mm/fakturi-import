@@ -108,15 +108,21 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
 def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
     if not suppliers_list:
         return None
-    eik_clean = re.sub(r'\D', '', str(extracted_eik or ''))
-    known_eiks = {
-        "131039504": "експрес логистика",
-        "121010539": "кока-кола",
-    }
-    for k_eik, k_kw in known_eiks.items():
-        if k_eik in eik_clean:
-            extracted_name = k_kw
-            break
+      eik_clean = re.sub(r'\D', '', str(extracted_eik or ''))
+    if len(eik_clean) >= 9 and os.path.exists("contragents.xls.xls"):
+        try:
+            df_c = pd.read_excel("contragents.xls.xls")
+            for _, row in df_c.iterrows():
+                row_str = " ".join(str(v) for v in row.values)
+                if eik_clean in re.sub(r'\D', '', row_str):
+                    for col in df_c.columns:
+                        val = str(row[col]).strip()
+                        if len(val) > 3 and not val.isdigit() and "еоод" in val.lower() or "оод" in val.lower() or "ад" in val.lower():
+                            extracted_name = val
+                            break
+                    break
+        except Exception:
+            pass
     if len(eik_clean) >= 9:
         for s in suppliers_list:
             s_eik = re.sub(r'\D', '', str(s.get("Bulstat", "") or s.get("EIK", "") or s.get("ContragentBulstat", "")))
