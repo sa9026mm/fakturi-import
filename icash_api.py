@@ -57,7 +57,7 @@ class ICashClient:
             return data.get("Data", data.get("data", []))
         return []
 
-        def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows, doc_date=""):
+            def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows, doc_date=""):
         op_params = {
             "ImportSource": "FakturiApp",
             "ImportRefID": str(doc_number)[:30],
@@ -77,7 +77,6 @@ class ICashClient:
         op_res = self._post("new-operation", op_params)
         if op_res.get("status") != 1:
             return False, f"Грешка при създаване на операция: {op_res.get('error_message', op_res)}"
-
 
         operation_id = op_res["data"]["OperationID"]
         added_count = 0
@@ -108,3 +107,4 @@ class ICashClient:
             "added_count": added_count,
             "skipped": skipped
         }
+
