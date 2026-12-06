@@ -2,14 +2,13 @@ import hashlib
 import time
 import requests
 
-
 class ICashClient:
-    def __init__(self, base_url, api_key, secret_key, stock_id, user_id=2):
+    def __init__(self, base_url, api_key, secret_key, warehouse_id, user_id=2):
         self.base_url = base_url.rstrip("/")
         self.api_key = str(api_key).strip()
         self.secret_key = str(secret_key).strip()
-        self.stock_id = str(stock_id).strip()
-        self.user_id = int(user_id) if str(user_id).strip().isdigit() else 2
+        self.warehouse_id = str(warehouse_id).strip()
+        self.user_id = str(user_id).strip()
         self.session_id = ""
 
     def _sign(self, payload_json):
@@ -35,8 +34,11 @@ class ICashClient:
         return r.json()
 
     def login(self):
-        wh_id = int(self.stock_id) if self.stock_id.isdigit() else 1
-        res = self._post("login", {"WareHouseID": wh_id, "UserID": self.user_id})
+        res = self._post("login", {
+            "WareHouseID": self.warehouse_id,
+            "UserID": self.user_id,
+            "details": "YES"
+        })
         if res.get("status") == 1:
             self.session_id = res["data"]["session_id"]
             return True, res["data"]
