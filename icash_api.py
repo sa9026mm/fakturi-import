@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import time
 import requests
 
@@ -10,16 +11,27 @@ class ICashClient:
         self.warehouse_id = str(warehouse_id).strip()
         self.user_id = str(user_id).strip()
         self.session_id = ""
+        self.counter = 0
 
-    def _post(self, endpoint, params_dict):
-        ts = str(int(time.time()))
-        payload = dict(params_dict)
-        payload["api_key"] = self.api_key
-        payload["timestamp"] = ts
+    def _sign(self):
+        self.counter += 1
+        nonce = int(time.time()) + self.counter
+        message = f"{nonce}{self.warehouse_id}{self.api_key}".encode("utf-8")
+        signature = hmac.new(self.secret_key.encode("utf-8"), message, hashlib.sha256).hexdigest().upper()
+        return nonce, signature
+
+    def _post(self, endpoint, extra_params=None):
+        nonce, signature = self._sign()
+        payload = {
+            "api_key": self.api_key,
+            "nonce": nonce,
+            "signature": signature,
+        }
         if self.session_id:
             payload["ses"] = self.session_id
-        raw = "".join(str(payload[k]) for k in sorted(payload.keys())) + self.secret_key
-        payload["signature"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        if extra_params:
+            payload.update(extra_params)
+
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         resp = requests.post(url, data=payload, timeout=20)
         resp.raise_for_status()
