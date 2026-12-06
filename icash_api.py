@@ -11,27 +11,19 @@ class ICashClient:
         self.user_id = str(user_id).strip()
         self.session_id = ""
 
-    def _sign(self, payload_json):
-        ts = str(int(time.time()))
-        raw = f"{self.api_key}{self.secret_key}{ts}{payload_json}"
-        sig = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        return ts, sig
-
     def _post(self, endpoint, params_dict):
-        import json
-        payload_json = json.dumps(params_dict, ensure_ascii=False, separators=(",", ":"))
-        ts, sig = self._sign(payload_json)
-        headers = {
-            "Content-Type": "application/json",
-            "X-Api-Key": self.api_key,
-            "X-Timestamp": ts,
-            "X-Signature": sig,
-        }
+        ts = str(int(time.time()))
+        payload = dict(params_dict)
+        payload["api_key"] = self.api_key
+        payload["timestamp"] = ts
         if self.session_id:
-            headers["X-Session-Id"] = self.session_id
+            payload["session_id"] = self.session_id
+        raw = "".join(str(payload[k]) for k in sorted(payload.keys())) + self.secret_key
+        payload["signature"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
-        r = requests.post(url, data=payload_json.encode("utf-8"), headers=headers, timeout=20)
-        return r.json()
+        resp = requests.post(url, data=payload, timeout=20)
+        resp.raise_for_status()
+        return resp.json()
 
     def login(self):
         res = self._post("login", {
