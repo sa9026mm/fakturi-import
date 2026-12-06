@@ -57,17 +57,17 @@ class ICashClient:
             return data.get("Data", data.get("data", []))
         return []
 
-    def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows, doc_date=""):
-            op_params = {
-        "ImportSource": "FakturiApp",
-        "ImportRefID": str(doc_number)[:30],
-        "OperationType": "Delivery",
-        "CashRegisterID": int(cash_register_id),
-        "StoreID": int(store_id),
-        "DocumentNumber": str(doc_number).strip(),
-        "DocumentType": 1,
-        "PriceType": 2,
-        "Comment": f"Автоматичен импорт от фактура № {doc_number}"
+        def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows, doc_date=""):
+        op_params = {
+            "ImportSource": "FakturiApp",
+            "ImportRefID": str(doc_number)[:30],
+            "OperationType": "Delivery",
+            "CashRegisterID": int(cash_register_id),
+            "StoreID": int(store_id),
+            "DocumentNumber": str(doc_number).strip(),
+            "DocumentType": 1,
+            "PriceType": 2,
+            "Comment": f"Автоматичен импорт от фактура № {doc_number}"
         }
         if doc_date:
             op_params["DocumentDate"] = str(doc_date).strip()
@@ -77,6 +77,7 @@ class ICashClient:
         op_res = self._post("new-operation", op_params)
         if op_res.get("status") != 1:
             return False, f"Грешка при създаване на операция: {op_res.get('error_message', op_res)}"
+
 
         operation_id = op_res["data"]["OperationID"]
         added_count = 0
