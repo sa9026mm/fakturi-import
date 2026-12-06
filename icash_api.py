@@ -35,7 +35,7 @@ class ICashClient:
         return r.json()
 
     def login(self):
-        res = self._post("login", {"StockID": self.stock_id, "UserID": self.user_id})
+        res = self._post("login", {"WareHouseID": self.stock_id, "UserID": self.user_id})
         if res.get("status") == 1:
             self.session_id = res["data"]["session_id"]
             return True, res["data"]
