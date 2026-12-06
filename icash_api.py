@@ -58,14 +58,12 @@ class ICashClient:
         return []
 
     def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows, doc_date=""):
-        date_txt = f" от {doc_date}" if doc_date else ""
         op_params = {
             "ImportSource": "FakturiApp",
-            "ImportRefID": str(doc_number).strip()[:30],
             "OperationType": "Delivery",
             "CashRegisterID": int(cash_register_id),
             "StoreID": int(store_id),
-            "Comment": f"Фактура № {doc_number}{date_txt}"
+            "Comment": "Автоматичен импорт от FakturiApp"
         }
         if contragent_id:
             op_params["ContragentID"] = int(contragent_id)
@@ -85,14 +83,13 @@ class ICashClient:
 
             inv_id = str(int(float(art_no)))
             qty = float(r.get("Kоличество", 0))
-            price_no_vat = float(r.get("Доставна цена без ДДС", 0))
-            price_with_vat = round(price_no_vat * 1.20, 4)
+            price = float(r.get("Доставна цена без ДДС", 0))
 
             row_res = self._post("add-operation-sale-item", {
                 "OperationID": operation_id,
                 "SaleItemInventoryID": inv_id,
                 "Qty": qty,
-                "SaleItemSinglePrice": price_with_vat
+                "SaleItemSinglePrice": price
             })
             if row_res.get("status") == 1:
                 added_count += 1
