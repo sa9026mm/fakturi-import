@@ -17,7 +17,7 @@ class ICashClient:
         payload["api_key"] = self.api_key
         payload["timestamp"] = ts
         if self.session_id:
-            payload["session_id"] = self.session_id
+            payload["ses"] = self.session_id
         raw = "".join(str(payload[k]) for k in sorted(payload.keys())) + self.secret_key
         payload["signature"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
