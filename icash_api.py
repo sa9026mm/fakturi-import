@@ -1,48 +1,41 @@
-import time
-import hmac
 import hashlib
+import time
 import requests
 
+
 class ICashClient:
-    def __init__(self, base_url, api_key, secret_key, warehouse_id, user_id):
+    def __init__(self, base_url, api_key, secret_key, stock_id, user_id=2):
         self.base_url = base_url.rstrip("/")
         self.api_key = str(api_key).strip()
         self.secret_key = str(secret_key).strip()
-        self.warehouse_id = str(warehouse_id).strip()
-        self.user_id = str(user_id).strip()
-        self.counter = 0
-        self.session_id = None
+        self.stock_id = str(stock_id).strip()
+        self.user_id = int(user_id)
+        self.session_id = ""
 
-    def _sign(self):
-        self.counter += 1
-        nonce = int(time.time()) + self.counter
-        message = f"{nonce}{self.warehouse_id}{self.api_key}".encode("utf-8")
-        signature = hmac.new(self.secret_key.encode("utf-8"), message, hashlib.sha256).hexdigest().upper()
-        return nonce, signature
+    def _sign(self, payload_json):
+        ts = str(int(time.time()))
+        raw = f"{self.api_key}{self.secret_key}{ts}{payload_json}"
+        sig = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return ts, sig
 
-    def _post(self, endpoint, extra_params=None):
-        nonce, signature = self._sign()
-        payload = {
-            "api_key": self.api_key,
-            "nonce": nonce,
-            "signature": signature,
+    def _post(self, endpoint, params_dict):
+        import json
+        payload_json = json.dumps(params_dict, ensure_ascii=False, separators=(",", ":"))
+        ts, sig = self._sign(payload_json)
+        headers = {
+            "Content-Type": "application/json",
+            "X-Api-Key": self.api_key,
+            "X-Timestamp": ts,
+            "X-Signature": sig,
         }
         if self.session_id:
-            payload["ses"] = self.session_id
-        if extra_params:
-            payload.update(extra_params)
-
+            headers["X-Session-Id"] = self.session_id
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
-        resp = requests.post(url, data=payload, timeout=20)
-        resp.raise_for_status()
-        return resp.json()
+        r = requests.post(url, data=payload_json.encode("utf-8"), headers=headers, timeout=20)
+        return r.json()
 
     def login(self):
-        res = self._post("login", {
-            "WareHouseID": self.warehouse_id,
-            "UserID": self.user_id,
-            "details": "YES"
-        })
+        res = self._post("login", {"StockID": self.stock_id, "UserID": self.user_id})
         if res.get("status") == 1:
             self.session_id = res["data"]["session_id"]
             return True, res["data"]
@@ -57,7 +50,7 @@ class ICashClient:
             return data.get("Data", data.get("data", []))
         return []
 
-            def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows, doc_date=""):
+    def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows, doc_date=""):
         op_params = {
             "ImportSource": "FakturiApp",
             "ImportRefID": str(doc_number)[:30],
@@ -107,4 +100,3 @@ class ICashClient:
             "added_count": added_count,
             "skipped": skipped
         }
-
