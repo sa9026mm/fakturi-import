@@ -68,7 +68,7 @@ class ICashClient:
         "DocumentType": 1,
         "PriceType": 2,
         "Comment": f"Автоматичен импорт от фактура № {doc_number}"
-    }
+        }
         if doc_date:
             op_params["DocumentDate"] = str(doc_date).strip()
         if contragent_id:
