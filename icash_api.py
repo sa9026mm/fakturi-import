@@ -9,7 +9,7 @@ class ICashClient:
         self.api_key = str(api_key).strip()
         self.secret_key = str(secret_key).strip()
         self.stock_id = str(stock_id).strip()
-        self.user_id = int(user_id)
+        self.user_id = int(user_id) if str(user_id).strip().isdigit() else 2
         self.session_id = ""
 
     def _sign(self, payload_json):
@@ -35,9 +35,8 @@ class ICashClient:
         return r.json()
 
     def login(self):
-        res = self._post("login", {"WarehouseID": int(self.stock_id)})
-        if res.get("status") != 1:
-            res = self._post("login", {})
+        wh_id = int(self.stock_id) if self.stock_id.isdigit() else 1
+        res = self._post("login", {"WareHouseID": wh_id, "UserID": self.user_id})
         if res.get("status") == 1:
             self.session_id = res["data"]["session_id"]
             return True, res["data"]
