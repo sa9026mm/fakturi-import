@@ -39,7 +39,7 @@ class CandidateChoice(BaseModel):
 class CandidateMatchList(BaseModel):
     matches: list[CandidateChoice]
 
-def prepare_file(uploaded_file, max_size=1800):
+def prepare_file(uploaded_file, max_size=1350):
     if uploaded_file.name.lower().endswith(".pdf"):
         return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
     image = Image.open(uploaded_file)
@@ -47,7 +47,9 @@ def prepare_file(uploaded_file, max_size=1800):
         image = image.convert("RGB")
     if max(image.size) > max_size:
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-    return image
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG", quality=85, optimize=True)
+    return types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
 
 def clean_supplier_code(s):
     s = str(s).strip()
@@ -252,11 +254,14 @@ def make_genai_client(api_key_str, api_ver=None):
 
 def generate_with_fallback(api_key_str, contents_list, schema, fast_only=False):
     if fast_only:
-        plan = [("gemini-3.1-flash-lite", 2, 35)]
+        plan = [
+            ("gemini-3.1-flash-lite", 2, 75),
+            ("gemini-2.5-flash", 1, 75),
+        ]
     else:
         plan = [
-            ("gemini-3-flash-preview", 1, 25),
-            ("gemini-3.1-flash-lite", 2, 35),
+            ("gemini-3.1-flash-lite", 2, 65),
+            ("gemini-3-flash-preview", 1, 65),
         ]
     last_error = None
     for model_name, max_attempts, timeout_sec in plan:
@@ -288,13 +293,14 @@ def generate_with_fallback(api_key_str, contents_list, schema, fast_only=False):
                                     response_mime_type="application/json",
                                     response_schema=schema,
                                     temperature=0.0,
+                                    http_options=types.HttpOptions(timeout=timeout_sec * 1000),
                                 ),
                             )
                             return response, model_name
                         except Exception as e2:
                             last_error = e2
-                if "503" in err_str or "429" in err_str or "overloaded" in err_str.lower() or "demand" in err_str.lower() or "timeout" in err_str.lower():
-                    time.sleep(2)
+                if any(k in err_str.lower() for k in ("503", "504", "429", "deadline", "overloaded", "demand", "timeout", "unavailable")):
+                    time.sleep(3)
                     continue
                 else:
                     break
@@ -413,11 +419,11 @@ if st.button("Генерирай файлове за импорт", type="primar
         full_catalog_lines = [f"{int(r['_art'])}: {str(r['Име на артикул']).strip()}" for _, r in df_clean.iterrows()]
         full_catalog_text = "\n".join(full_catalog_lines)
 
-        progress_bar = st.progress(0, text="Започва обработка на фактурите...")
         total_files = len(uploaded_images)
+        progress_bar = st.progress(0, text=f"Започва обработка на {total_files} документа...")
 
-        for f_idx, img_file in enumerate(uploaded_images):
-            progress_bar.progress(int((f_idx / total_files) * 100), text=f"Обработка на документ {f_idx + 1} от {total_files}: {img_file.name}...")
+        for file_idx, img_file in enumerate(uploaded_images):
+            progress_bar.progress(file_idx / total_files, text=f"Обработка на документ {file_idx + 1} от {total_files}: {img_file.name}...")
             with st.spinner(f"Обработка на {img_file.name}..."):
                 content_item = prepare_file(img_file)
                 prompt = (
@@ -473,7 +479,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                             "Return the exact ArtNo for each row_index, or empty string if truly absent from catalog."
                         )
                         try:
-                            m_resp, _ = generate_with_fallback(api_key, [match_prompt], CandidateMatchList, fast_only=False)
+                            m_resp, _ = generate_with_fallback(api_key, [match_prompt], CandidateMatchList, fast_only=True)
                             m_data = json.loads(m_resp.text)
                             for m in m_data.get('matches', []):
                                 r_idx = m.get('row_index')
@@ -512,7 +518,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                         })
                     st.session_state["processed_docs"].append({
                         "file_name": img_file.name,
-                        "doc_number": data.get("doc_number", f"000{f_idx+1}"),
+                        "doc_number": data.get("doc_number", f"000{file_idx+1}"),
                         "doc_date": data.get("doc_date", ""),
                         "supplier_name": data.get("supplier_name", ""),
                         "supplier_eik": data.get("supplier_eik", ""),
@@ -522,17 +528,17 @@ if st.button("Генерирай файлове за импорт", type="primar
                     })
                 except Exception as e:
                     st.error(f"Грешка при обработка на {img_file.name}: {e}")
-        progress_bar.progress(100, text=f"Готово! Обработени са {total_files} документа.")
+            if file_idx < total_files - 1:
+                time.sleep(1.5)
+        progress_bar.progress(1.0, text=f"Готово! Обработени са {len(st.session_state['processed_docs'])} от {total_files} документа.")
 
-docs_list = st.session_state["processed_docs"]
-edited_tables_by_idx = {}
+edited_tables = {}
+doc_settings = {}
+total_docs = len(st.session_state["processed_docs"])
 
-if docs_list:
-    st.success(f"Заредени и обработени документи: {len(docs_list)}")
-
-for idx, doc in enumerate(docs_list):
-    st.subheader(f"Документ {idx + 1}/{len(docs_list)}: Фактура No {doc['doc_number']} ({doc['file_name']}) | Валута: {doc['currency']}")
-    st.info(f"Разчетен доставчик от документа: '{doc.get('supplier_name', '')}' | ЕИК: '{doc.get('supplier_eik', '')}'")
+for idx, doc in enumerate(st.session_state["processed_docs"]):
+    st.subheader(f"Документ {idx + 1}/{total_docs} — Фактура No {doc['doc_number']} ({doc['file_name']})")
+    st.info(f"Разчетен доставчик от документа: '{doc.get('supplier_name', '')}' | ЕИК: '{doc.get('supplier_eik', '')}' | Валута: {doc['currency']}")
     if nomen_options and not doc["df"].empty:
         with st.container(border=True):
             st.markdown("**Бързо търсене в номенклатурата и запомняне занапред:**")
@@ -577,7 +583,7 @@ for idx, doc in enumerate(docs_list):
         key=f"ed_{idx}_{doc['file_name']}",
         use_container_width=True
     )
-    edited_tables_by_idx[idx] = edited_df
+    edited_tables[idx] = edited_df
 
     full_export_df = doc["df"].copy()
     for col in edited_df.columns:
@@ -609,7 +615,9 @@ for idx, doc in enumerate(docs_list):
                 default_sup_idx = sup_opts.index(auto_sup_id) if auto_sup_id in sup_opts else 0
                 sup_id = st.selectbox("Доставчик (автоматично или по избор)", options=sup_opts, index=default_sup_idx, format_func=lambda k: "Без избран доставчик" if k is None else f"{sup_map.get(k, '')}", key=f"sp_{idx}")
 
-            if st.button(f"Запиши като ЧЕРНОВА в I-CASH", key=f"send_{idx}"):
+            doc_settings[idx] = (store_id, reg_id, sup_id)
+
+            if st.button(f"Запиши само тази фактура като ЧЕРНОВА в I-CASH", key=f"send_{idx}"):
                 ok, res = st.session_state["icash_client"].create_draft_delivery(store_id=store_id, cash_register_id=reg_id, contragent_id=sup_id, doc_number=doc["doc_number"], doc_date=doc.get("doc_date", ""), rows=edited_df.to_dict(orient="records"))
                 if ok:
                     st.success(f"Създадена е чернова на доставка No {res['OperationID']} в I-CASH! Добавени редове: {res['added_count']}.")
@@ -619,39 +627,27 @@ for idx, doc in enumerate(docs_list):
                     st.error(res)
     st.divider()
 
-if len(docs_list) >= 2 and "icash_client" in st.session_state:
-    st.subheader(f"Масово изпращане на всички {len(docs_list)} документа в I-CASH")
-    if st.button(f"Запиши ВСИЧКИ {len(docs_list)} фактури като отделни ЧЕРНОВИ в I-CASH", type="primary", use_container_width=True, key="batch_send_all"):
-        stores = st.session_state.get("icash_stores", {})
-        registers = st.session_state.get("icash_registers", [])
-        suppliers = st.session_state.get("icash_suppliers", [])
-        default_store = list(stores.keys())[0] if stores else None
-        default_reg = registers[0]["id"] if registers else None
-
-        batch_results = []
-        for idx, doc in enumerate(docs_list):
-            st_val = st.session_state.get(f"st_{idx}", default_store)
-            rg_val = st.session_state.get(f"rg_{idx}", default_reg)
-            sp_val = st.session_state.get(f"sp_{idx}")
-            if sp_val is None and f"sp_{idx}" not in st.session_state:
-                sp_val = find_best_supplier(doc.get("supplier_name", ""), doc.get("supplier_eik", ""), suppliers)
-            rows_to_send = edited_tables_by_idx[idx].to_dict(orient="records")
+if total_docs >= 2 and "icash_client" in st.session_state:
+    st.subheader(f"Масово изпращане към I-CASH ({total_docs} фактури)")
+    if st.button(f"Запиши ВСИЧКИ {total_docs} фактури като отделни ЧЕРНОВИ в I-CASH", type="primary", use_container_width=True, key="send_all_icash"):
+        batch_progress = st.progress(0, text="Създаване на чернови в I-CASH...")
+        for idx, doc in enumerate(st.session_state["processed_docs"]):
+            batch_progress.progress(idx / total_docs, text=f"Изпращане на документ {idx + 1} от {total_docs} (Фактура No {doc['doc_number']})...")
+            s_id, r_id, c_id = doc_settings.get(idx, (None, None, None))
+            rows_to_send = edited_tables[idx].to_dict(orient="records")
             ok, res = st.session_state["icash_client"].create_draft_delivery(
-                store_id=st_val,
-                cash_register_id=rg_val,
-                contragent_id=sp_val,
+                store_id=s_id,
+                cash_register_id=r_id,
+                contragent_id=c_id,
                 doc_number=doc["doc_number"],
                 doc_date=doc.get("doc_date", ""),
                 rows=rows_to_send
             )
             if ok:
-                skip_txt = f" (пропуснати без Арт №: {len(res['skipped'])})" if res["skipped"] else ""
-                batch_results.append((True, f"Документ {idx+1} ({doc['file_name']}): Създадена чернова № {res['OperationID']} — добавени {res['added_count']} реда{skip_txt}."))
+                msg = f"Документ {idx + 1}/{total_docs} (Фактура No {doc['doc_number']}): Създадена чернова No {res['OperationID']} ({res['added_count']} реда)."
+                if res["skipped"]:
+                    msg += " Пропуснати: " + ", ".join(res["skipped"])
+                st.success(msg)
             else:
-                batch_results.append((False, f"Документ {idx+1} ({doc['file_name']}): {res}"))
-
-        for ok_b, msg_b in batch_results:
-            if ok_b:
-                st.success(msg_b)
-            else:
-                st.error(msg_b)
+                st.error(f"Документ {idx + 1}/{total_docs} (Фактура No {doc['doc_number']}): {res}")
+        batch_progress.progress(1.0, text="Всички фактури са обработени към I-CASH!")
