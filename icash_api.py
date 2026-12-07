@@ -84,6 +84,8 @@ class ICashClient:
             inv_id = str(int(float(art_no)))
             qty = float(r.get("Kоличество", 0))
             price = float(r.get("Доставна цена без ДДС", 0))
+            if price <= 0:
+                price = 0.0001
 
             row_res = self._post("add-operation-sale-item", {
                 "OperationID": operation_id,
