@@ -52,7 +52,7 @@ def prepare_file(uploaded_file, max_size=1800):
 def clean_supplier_code(s):
     s = str(s).strip()
     s = re.sub(r'^\d{5,7}\s+', '', s)
-    s = re.sub(r'\s*/\s*(?:[xXхХ]\s*)?\d+\s*(?:БР\.?|Ш\.?Б\\.?|К-Т|БОКС|ВП|КТ)?\s*/?\s*$', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\s*/\s*(?:[xXхХ]\s*)?\d+\s*(?:БР\.?|Ш\.?Б\.?|К-Т|БОКС|ВП|КТ)?\s*/?\s*$', '', s, flags=re.IGNORECASE)
     return s.strip()
 
 def normalize_text(s):
@@ -394,7 +394,7 @@ if df_nomen is not None:
         nomen_options.append(label)
         nomen_lookup[label] = (float(art_int), nm)
 
-uploaded_images = st.file_uploader("Качете снимки или PDF на фактури", type=["jpg", "jpeg", "png", "webp", "pdf"], accept_multiple_files=True)
+uploaded_images = st.file_uploader("Качете снимки или PDF на фактури (може и няколко наведнъж)", type=["jpg", "jpeg", "png", "webp", "pdf"], accept_multiple_files=True)
 
 if st.button("Генерирай файлове за импорт", type="primary"):
     if not api_key:
@@ -413,7 +413,11 @@ if st.button("Генерирай файлове за импорт", type="primar
         full_catalog_lines = [f"{int(r['_art'])}: {str(r['Име на артикул']).strip()}" for _, r in df_clean.iterrows()]
         full_catalog_text = "\n".join(full_catalog_lines)
 
-        for img_file in uploaded_images:
+        progress_bar = st.progress(0, text="Започва обработка на фактурите...")
+        total_files = len(uploaded_images)
+
+        for f_idx, img_file in enumerate(uploaded_images):
+            progress_bar.progress(int((f_idx / total_files) * 100), text=f"Обработка на документ {f_idx + 1} от {total_files}: {img_file.name}...")
             with st.spinner(f"Обработка на {img_file.name}..."):
                 content_item = prepare_file(img_file)
                 prompt = (
@@ -508,7 +512,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                         })
                     st.session_state["processed_docs"].append({
                         "file_name": img_file.name,
-                        "doc_number": data.get("doc_number", "0000"),
+                        "doc_number": data.get("doc_number", f"000{f_idx+1}"),
                         "doc_date": data.get("doc_date", ""),
                         "supplier_name": data.get("supplier_name", ""),
                         "supplier_eik": data.get("supplier_eik", ""),
@@ -518,9 +522,16 @@ if st.button("Генерирай файлове за импорт", type="primar
                     })
                 except Exception as e:
                     st.error(f"Грешка при обработка на {img_file.name}: {e}")
+        progress_bar.progress(100, text=f"Готово! Обработени са {total_files} документа.")
 
-for idx, doc in enumerate(st.session_state["processed_docs"]):
-    st.subheader(f"Фактура No {doc['doc_number']} (Валута: {doc['currency']}) - модел: {doc['used_model']}")
+docs_list = st.session_state["processed_docs"]
+edited_tables_by_idx = {}
+
+if docs_list:
+    st.success(f"Заредени и обработени документи: {len(docs_list)}")
+
+for idx, doc in enumerate(docs_list):
+    st.subheader(f"Документ {idx + 1}/{len(docs_list)}: Фактура No {doc['doc_number']} ({doc['file_name']}) | Валута: {doc['currency']}")
     st.info(f"Разчетен доставчик от документа: '{doc.get('supplier_name', '')}' | ЕИК: '{doc.get('supplier_eik', '')}'")
     if nomen_options and not doc["df"].empty:
         with st.container(border=True):
@@ -566,6 +577,7 @@ for idx, doc in enumerate(st.session_state["processed_docs"]):
         key=f"ed_{idx}_{doc['file_name']}",
         use_container_width=True
     )
+    edited_tables_by_idx[idx] = edited_df
 
     full_export_df = doc["df"].copy()
     for col in edited_df.columns:
@@ -606,3 +618,40 @@ for idx, doc in enumerate(st.session_state["processed_docs"]):
                 else:
                     st.error(res)
     st.divider()
+
+if len(docs_list) >= 2 and "icash_client" in st.session_state:
+    st.subheader(f"Масово изпращане на всички {len(docs_list)} документа в I-CASH")
+    if st.button(f"Запиши ВСИЧКИ {len(docs_list)} фактури като отделни ЧЕРНОВИ в I-CASH", type="primary", use_container_width=True, key="batch_send_all"):
+        stores = st.session_state.get("icash_stores", {})
+        registers = st.session_state.get("icash_registers", [])
+        suppliers = st.session_state.get("icash_suppliers", [])
+        default_store = list(stores.keys())[0] if stores else None
+        default_reg = registers[0]["id"] if registers else None
+
+        batch_results = []
+        for idx, doc in enumerate(docs_list):
+            st_val = st.session_state.get(f"st_{idx}", default_store)
+            rg_val = st.session_state.get(f"rg_{idx}", default_reg)
+            sp_val = st.session_state.get(f"sp_{idx}")
+            if sp_val is None and f"sp_{idx}" not in st.session_state:
+                sp_val = find_best_supplier(doc.get("supplier_name", ""), doc.get("supplier_eik", ""), suppliers)
+            rows_to_send = edited_tables_by_idx[idx].to_dict(orient="records")
+            ok, res = st.session_state["icash_client"].create_draft_delivery(
+                store_id=st_val,
+                cash_register_id=rg_val,
+                contragent_id=sp_val,
+                doc_number=doc["doc_number"],
+                doc_date=doc.get("doc_date", ""),
+                rows=rows_to_send
+            )
+            if ok:
+                skip_txt = f" (пропуснати без Арт №: {len(res['skipped'])})" if res["skipped"] else ""
+                batch_results.append((True, f"Документ {idx+1} ({doc['file_name']}): Създадена чернова № {res['OperationID']} — добавени {res['added_count']} реда{skip_txt}."))
+            else:
+                batch_results.append((False, f"Документ {idx+1} ({doc['file_name']}): {res}"))
+
+        for ok_b, msg_b in batch_results:
+            if ok_b:
+                st.success(msg_b)
+            else:
+                st.error(msg_b)
