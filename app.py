@@ -12,6 +12,7 @@ import time
 import base64
 import urllib.request
 from difflib import SequenceMatcher
+from decimal import Decimal, InvalidOperation
 from icash_api import ICashClient
 
 st.set_page_config(page_title="Импорт на фактури", layout="wide")
@@ -40,6 +41,32 @@ class CandidateChoice(BaseModel):
 
 class CandidateMatchList(BaseModel):
     matches: list[CandidateChoice]
+
+def normalize_barcode(value):
+    """Normalize Excel/CSV barcodes, including numeric cells stored as floats."""
+    if pd.isna(value):
+        return ""
+    if isinstance(value, (int, float)):
+        if float(value).is_integer():
+            return str(int(value))
+        return ""
+    text = str(value).strip().replace(" ", "")
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    elif re.fullmatch(r"\d+(?:\.\d+)?[eE][+-]?\d+", text):
+        try:
+            text = format(Decimal(text), "f").split(".", 1)[0]
+        except InvalidOperation:
+            return ""
+    return re.sub(r"\D", "", text)
+
+def known_art_no(value, df_nomen):
+    known = pd.to_numeric(df_nomen.get("Арт №", pd.Series(dtype=float)), errors="coerce")
+    try:
+        art = float(value)
+    except (TypeError, ValueError):
+        return False
+    return bool((known == art).any())
 
 def save_rules_to_github(new_rules_text):
     token = st.secrets.get("GITHUB_TOKEN", "") if hasattr(st, "secrets") else ""
@@ -147,28 +174,40 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
     name_norm = normalize_text(doc_name)
     raw_lower = str(doc_name).lower().strip()
     clean_lower = clean_invoice_item_name(doc_name).lower().strip()
-    barcode_clean = re.sub(r'\D', '', str(barcode or ''))
+    barcode_clean = normalize_barcode(barcode)
 
     for line in custom_rules.splitlines():
         line_s = line.strip()
         if not line_s:
             continue
+        if re.search(r"арт\s*№\s*(?:празен|празно|празна)|оставям\s+(?:го\s+)?празен", line_s, flags=re.I):
+            condition = re.split(r"(?:->|→|=|:)", line_s, maxsplit=1)[0].strip().lstrip("-*• ")
+            condition = re.sub(r"\s+(?:липсва|няма)\b.*$", "", condition, flags=re.I)
+            condition_norm = normalize_text(condition)
+            condition_tokens = [t for t in condition_norm.split() if len(t) > 1 and t not in {"на", "за", "в", "от"}]
+            if condition_tokens and all(t in name_norm for t in condition_tokens):
+                return "", "[Правило] Артикулният номер остава празен"
         m = re.search(r'^-?\s*(.+?)\s*(?:->|→|=|:|влиза\s+под)\s*.*?(\d+)\s*$', line_s, flags=re.IGNORECASE)
         if m:
             kw_raw = m.group(1).lower().strip()
             kw_norm = normalize_text(m.group(1))
             if (kw_raw and (kw_raw in raw_lower or kw_raw in clean_lower)) or (kw_norm and len(kw_norm) >= 4 and kw_norm in name_norm):
                 art = float(m.group(2))
-                return art, f"[Правило] Арт No {int(art)}"
+                if known_art_no(art, df_nomen):
+                    return art, f"[Правило] Арт No {int(art)}"
 
     if "шато карнобат" in name_norm and ("3л" in name_norm or "3 l" in name_norm):
-        return 10.0, "[Правило] Шато Карнобат 3л (Арт No 10)"
+        if known_art_no(10, df_nomen):
+            return 10.0, "[Правило] Шато Карнобат 3л (Арт No 10)"
     if "сайкъл" in name_norm and ("750" in name_norm or "0.75" in name_norm):
-        return 18.0, "[Правило] Вино Сайкъл 750мл (Арт No 18)"
+        if known_art_no(18, df_nomen):
+            return 18.0, "[Правило] Вино Сайкъл 750мл (Арт No 18)"
     if ("бианчи" in name_norm or "bianchi" in name_norm) and ("1кг" in name_norm or "1000г" in name_norm or "1 kg" in name_norm):
-        return 1.0, "[Правило] Кафе Бианчи 1кг (Арт No 1)"
+        if known_art_no(1, df_nomen):
+            return 1.0, "[Правило] Кафе Бианчи 1кг (Арт No 1)"
     if "мляко" in name_norm and ("1л" in name_norm or "1 l" in name_norm or "1000мл" in name_norm):
-        return 4.0, "[Правило] Мляко 1л -> 20бр x 50мл (Арт No 4)"
+        if known_art_no(4, df_nomen):
+            return 4.0, "[Правило] Мляко 1л -> 20бр x 50мл (Арт No 4)"
 
     if len(barcode_clean) >= 6 and '_bc' in df_nomen.columns:
         bc_matches = df_nomen[df_nomen['_bc'] == barcode_clean]
@@ -179,11 +218,11 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
 
 def apply_unit_conversion(doc_name, art_no, qty, price_no_vat):
     name_norm = normalize_text(doc_name)
-    is_bianchi_1kg = (art_no == 1.0) or (("бианчи" in name_norm or "bianchi" in name_norm) and ("1кг" in name_norm or "1000г" in name_norm))
+    is_bianchi_1kg = ("бианчи" in name_norm or "bianchi" in name_norm) and any(k in name_norm for k in ["1кг", "1kg", "1000г", "1000g"])
     if is_bianchi_1kg and qty > 0 and qty < 50:
         return round(qty * 140.0, 4), round(price_no_vat / 140.0, 4)
 
-    is_milk_1l = (art_no == 4.0) or ("мляко" in name_norm and ("1л" in name_norm or "1000мл" in name_norm))
+    is_milk_1l = ("мляко" in name_norm or "milk" in name_norm or "mizo" in name_norm) and any(k in name_norm for k in ["1л", "1 л", "1.0л", "1000мл", "1000 мл", "barista"])
     if is_milk_1l and qty > 0 and qty < 15:
         return round(qty * 20.0, 4), round(price_no_vat / 20.0, 4)
 
@@ -215,7 +254,7 @@ def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
     if len(eik_clean) >= 9:
         for s in suppliers_list:
             s_eik = re.sub(r'\D', '', str(s.get("Bulstat", "") or s.get("EIK", "") or s.get("ContragentBulstat", "")))
-            if s_eik and eik_clean in s_eik:
+            if s_eik and (s_eik == eik_clean or s_eik.endswith(eik_clean)):
                 return s.get("ContragentID")
     if not extracted_name:
         return None
@@ -262,6 +301,19 @@ def generate_with_fallback(client, contents_list, schema):
                 else:
                     break
     raise last_error
+
+def response_to_dict(response):
+    """Use Gemini's parsed schema result when available, with JSON text fallback."""
+    parsed = getattr(response, "parsed", None)
+    if parsed is not None:
+        if hasattr(parsed, "model_dump"):
+            return parsed.model_dump()
+        if isinstance(parsed, dict):
+            return parsed
+    response_text = getattr(response, "text", None)
+    if not response_text:
+        raise ValueError("Gemini върна празен отговор.")
+    return json.loads(response_text)
 
 if "pending_rule" in st.session_state:
     new_r = st.session_state.pop("pending_rule")
@@ -371,7 +423,7 @@ if st.button("Генерирай файлове за импорт", type="primar
         df_clean = df_nomen.copy()
         df_clean['_art'] = pd.to_numeric(df_clean['Арт №'], errors='coerce')
         df_clean = df_clean.dropna(subset=['_art'])
-        df_clean['_bc'] = df_clean['Баркод'].fillna('').astype(str).str.replace(r'\D', '', regex=True)
+        df_clean['_bc'] = df_clean['Баркод'].map(normalize_barcode)
         art_to_name = dict(zip(df_clean['_art'], df_clean['Име на артикул']))
         full_catalog_lines = [f"{int(r['_art'])}: {str(r['Име на артикул']).strip()}" for _, r in df_clean.iterrows()]
         full_catalog_str = "\n".join(full_catalog_lines)
@@ -399,7 +451,7 @@ CRITICAL RULES:
 6) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
-                    data = json.loads(response.text)
+                    data = response_to_dict(response)
                     rows_data = data.get('rows', [])
                     unmatched_for_ai = []
                     resolved = {}
@@ -428,7 +480,7 @@ Invoice Items to Match:
 """ + "\n".join(unmatched_for_ai)
                         try:
                             m_resp, _ = generate_with_fallback(client, [match_prompt], CandidateMatchList)
-                            m_data = json.loads(m_resp.text)
+                            m_data = response_to_dict(m_resp)
                             for m in m_data.get('matches', []):
                                 r_idx = m.get('row_index')
                                 c_art = str(m.get('chosen_art_no', '')).strip()
@@ -454,6 +506,8 @@ Invoice Items to Match:
                                     qty = float(inferred_qty)
 
                         art_no, match_info = resolved.get(i, (None, "Не е намерен в номенклатурата"))
+                        qty_before_conversion = qty
+                        price_before_conversion = price_no_vat
                         qty, price_no_vat = apply_unit_conversion(r.get('doc_name', ''), art_no, qty, price_no_vat)
                         price_no_vat = round(price_no_vat, 4)
                         price_with_vat = round(price_no_vat * 1.20, 4)
@@ -473,7 +527,9 @@ Invoice Items to Match:
                             "Партида": "",
                             "Най-добър до (само за доставка)": "",
                             "_Проверка (Фактура -> Номенклатура)": r.get('doc_name', ''),
-                            "_raw_doc_name": r.get('doc_name', '')
+                            "_raw_doc_name": r.get('doc_name', ''),
+                            "_qty_before_conversion": qty_before_conversion,
+                            "_price_before_conversion": price_before_conversion
                         })
                     st.session_state["processed_docs"].append({
                         "file_name": img_file.name,
@@ -514,8 +570,8 @@ for idx, doc in enumerate(docs_list):
                         r_i = row_labels.index(sel_row_label)
                         chosen_art, chosen_name = nomen_lookup[sel_nomen_label]
                         raw_doc = doc["df"].at[r_i, "_raw_doc_name"]
-                        cur_q = float(doc["df"].at[r_i, "Kоличество"])
-                        cur_p = float(doc["df"].at[r_i, "Доставна цена без ДДС"])
+                        cur_q = float(doc["df"].at[r_i, "_qty_before_conversion"])
+                        cur_p = float(doc["df"].at[r_i, "_price_before_conversion"])
                         new_q, new_p = apply_unit_conversion(raw_doc, chosen_art, cur_q, cur_p)
                         doc["df"].at[r_i, "Артикулен номер"] = chosen_art
                         doc["df"].at[r_i, "Артикул"] = chosen_name
@@ -533,7 +589,8 @@ for idx, doc in enumerate(docs_list):
                         st.rerun()
 
     hide_cols = [
-        "_raw_doc_name", "Баркод", "Валута", "Данъчна група", "Мерна ед.",
+        "_raw_doc_name", "_qty_before_conversion", "_price_before_conversion",
+        "Баркод", "Валута", "Данъчна група", "Мерна ед.",
         "Референтен номер на операцията", "Партида", "Най-добър до (само за доставка)"
     ]
     display_df = doc["df"].drop(columns=hide_cols, errors="ignore").copy()
@@ -555,7 +612,7 @@ for idx, doc in enumerate(docs_list):
     for col in edited_df.columns:
         if col in full_export_df.columns and len(edited_df) == len(full_export_df):
             full_export_df[col] = edited_df[col].values
-    export_df = full_export_df.drop(columns=["№", "_Проверка (Фактура -> Номенклатура)", "_raw_doc_name"], errors="ignore")
+    export_df = full_export_df.drop(columns=["№", "_Проверка (Фактура -> Номенклатура)", "_raw_doc_name", "_qty_before_conversion", "_price_before_conversion"], errors="ignore")
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
