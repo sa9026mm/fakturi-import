@@ -23,6 +23,61 @@ def save_json(filepath, data):
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
+def normalize_code(value):
+    """Keep spreadsheet product codes stable when Excel stores them as numbers."""
+    if pd.isna(value):
+        return ""
+    text = str(value).strip()
+    return re.sub(r"\.0+$", "", text)
+
+def parse_local_number(value):
+    """Parse decimal values in both 1,23 and 1.234,56 formats."""
+    if pd.isna(value):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip().replace("\u00a0", "").replace(" ", "")
+    if not text:
+        return 0.0
+    if "," in text and "." in text:
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif "," in text:
+        text = text.replace(",", ".")
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+def rule_match(invoice_name, nom_df, rules_text):
+    """Apply simple, explicit special rules such as 'Шато Карнобат -> Арт № 10'."""
+    invoice_norm = normalize_text(invoice_name)
+    for line in str(rules_text or "").splitlines():
+        line = line.strip().lstrip("-*• ")
+        if not line:
+            continue
+        target_match = re.search(r"арт(?:икулен)?\s*(?:№|номер)\s*(празен|[^\s.]+)", line, re.I)
+        if not target_match:
+            continue
+        target = target_match.group(1).strip()
+        # Text before the action describes the item or condition the rule applies to.
+        condition = re.split(r"\s*(?:\b(?:влизат|влиза|липсва|оставям)\b|->)", line, maxsplit=1, flags=re.I)[0]
+        condition = re.sub(r"^всички\s+(?:разфасовки|сортове|видове|артикули)\s*", "", condition, flags=re.I)
+        condition = re.sub(r"^всички\s+", "", condition, flags=re.I)
+        condition = normalize_text(condition)
+        tokens = [token for token in condition.split() if len(token) > 1 and token not in {"на", "за", "в", "от"}]
+        if not tokens or not all(token in invoice_norm for token in tokens):
+            continue
+        if target.lower() == "празен":
+            return "", ""
+        target_code = normalize_code(target)
+        matches = nom_df[nom_df["Артикулен номер"].map(normalize_code) == target_code]
+        if not matches.empty:
+            return str(matches.iloc[0]["Артикул"]).strip(), target_code
+    return None
+
 if "special_rules" not in st.session_state:
     st.session_state.special_rules = load_json(
         RULES_FILE,
@@ -61,7 +116,7 @@ def match_nomenclature(invoice_name, nom_df, learned_dict):
     # 1. Проверка в запаметените връзки (Бързо обучение)
     if clean_inv in learned_dict:
         entry = learned_dict[clean_inv]
-        return entry.get("name", ""), entry.get("code", "")
+        return entry.get("name", ""), normalize_code(entry.get("code", ""))
 
     if nom_df is None or nom_df.empty:
         return "", ""
@@ -83,6 +138,12 @@ def match_nomenclature(invoice_name, nom_df, learned_dict):
         if not nom_tokens:
             continue
 
+        # A conflicting explicit size/volume is a disqualifier (e.g. 500 ml vs 700 ml).
+        invoice_numbers = set(re.findall(r"\b[\w]*\d+[\w]*\b", inv_norm))
+        nomen_numbers = set(re.findall(r"\b[\w]*\d+[\w]*\b", nom_norm))
+        if invoice_numbers and nomen_numbers and not invoice_numbers.intersection(nomen_numbers):
+            continue
+
         common = inv_tokens.intersection(nom_tokens)
         score = len(common) / max(len(inv_tokens), len(nom_tokens))
         if score > best_score:
@@ -91,7 +152,7 @@ def match_nomenclature(invoice_name, nom_df, learned_dict):
             best_code = nom_code
 
     # Праг на съвпадение, за да не остават празни при близко име
-    if best_score >= 0.35:
+    if best_score >= 0.55:
         return best_name, best_code
 
     return "", ""
@@ -115,7 +176,7 @@ def parse_nomenclature_file(uploaded_file):
             name_col = c
 
     out = pd.DataFrame({
-        "Артикулен номер": df[code_col].fillna("").astype(str).str.strip(),
+        "Артикулен номер": df[code_col].map(normalize_code),
         "Артикул": df[name_col].fillna("").astype(str).str.strip()
     })
     out = out[out["Артикул"] != ""].reset_index(drop=True)
@@ -144,25 +205,25 @@ with st.sidebar:
 
     st.divider()
 
-    st.subheader("2. Специални правила (Памет)")
+    st.subheader("2. Специални правила")
     rules_text = st.text_area(
         "Правила за разпознаване:",
         value=st.session_state.special_rules,
         height=160
     )
-    if st.button("💾 Запази правилата завинаги"):
+    if st.button("💾 Запази правилата"):
         st.session_state.special_rules = rules_text
         save_json(RULES_FILE, rules_text)
-        st.success("Правилата са запазени!")
+        st.success("Правилата са записани във файловата система на текущата инстанция. При рестарт или ново разполагане може да се наложи да ги въведеш отново.")
 
     st.divider()
 
     st.subheader("3. Връзка с I-CASH")
     if st.button("🔗 Свържи се с I-CASH"):
-        st.info("Модулът за директна синхронизация с I-CASH е готов за конфигуриране.")
+        st.info("Директната връзка с I-CASH още не е конфигурирана в тази версия. Засега можеш да изтеглиш Excel файла за импорт.")
 
 # --- ОСНОВЕН ЕКРАН ---
-with st.expander("⚡ Бързо обучение: свържи артикул от фактурата завинаги"):
+with st.expander("⚡ Бързо обучение: запомни връзка между артикулите"):
     col_q1, col_q2, col_q3, col_q4 = st.columns([3, 3, 2, 1])
     with col_q1:
         raw_inv_name = st.text_input("Текст от фактурата (_Проверка)")
@@ -180,7 +241,7 @@ with st.expander("⚡ Бързо обучение: свържи артикул �
                     "code": target_art_code.strip()
                 }
                 save_json(LEARNED_FILE, st.session_state.learned_mappings)
-                st.success("Запаметено!")
+                st.success("Връзката е записана във файловата система на текущата инстанция. При рестарт или ново разполагане може да се наложи да я въведеш отново.")
 
 st.subheader("📄 Обработка на фактура")
 col_up, col_mode = st.columns([2, 1])
@@ -229,10 +290,8 @@ def process_invoice_df(raw_df, nom_df, learned_dict, multiply_packs=False):
         if not check_name or check_name.lower() == "nan":
             continue
 
-        raw_qty = pd.to_numeric(str(r.get(qty_col, 0)).replace(",", "."), errors="coerce")
-        raw_price = pd.to_numeric(str(r.get(price_col, 0)).replace(",", "."), errors="coerce")
-        raw_qty = 0.0 if pd.isna(raw_qty) else float(raw_qty)
-        raw_price = 0.0 if pd.isna(raw_price) else float(raw_price)
+        raw_qty = parse_local_number(r.get(qty_col, 0))
+        raw_price = parse_local_number(r.get(price_col, 0))
 
         # Корекция на бъга с двойно умножение/деление по /Х 6/, /Х 12/, /Х 50/
         if multiply_packs:
@@ -243,7 +302,11 @@ def process_invoice_df(raw_df, nom_df, learned_dict, multiply_packs=False):
             final_qty = raw_qty
             final_price = raw_price
 
-        matched_name, matched_code = match_nomenclature(check_name, nom_df, learned_dict)
+        special_match = rule_match(check_name, nom_df, st.session_state.get("special_rules", ""))
+        if special_match is None:
+            matched_name, matched_code = match_nomenclature(check_name, nom_df, learned_dict)
+        else:
+            matched_name, matched_code = special_match
 
         # Ако няма съвпадение в номенклатурата, попълваме изчистеното име от фактурата, за да не стои празно
         if not matched_name:
