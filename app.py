@@ -491,6 +491,32 @@ CRITICAL RULES:
                                 bonus_idx = candidates[0]
                                 rows_data[bonus_idx]['unit_price_no_vat'] = 0.0
                                 rows_data[bonus_idx]['net_line_total'] = 0.0
+                        # A vision model may misread a blank bonus row by splitting
+                        # the invoice total across two identical consecutive items.
+                        # For a two-line invoice containing only the same item, test
+                        # whether one row's implied paid price matches the sibling's
+                        # extracted price. If exactly one row fits, keep that row paid.
+                        if len(rows_data) == 2 and row_keys[0] and row_keys[0] == row_keys[1]:
+                            quantities = [
+                                float(row.get('raw_qty', 1) or 0) * max(1, int(row.get('pieces_per_pack', 1) or 1))
+                                for row in rows_data
+                            ]
+                            prices = [float(row.get('unit_price_no_vat', 0.0) or 0.0) for row in rows_data]
+                            possible_paid_rows = []
+                            for paid_idx in range(2):
+                                sibling_idx = 1 - paid_idx
+                                if quantities[paid_idx] <= 0 or prices[sibling_idx] <= 0:
+                                    continue
+                                implied_paid_price = invoice_net_total / quantities[paid_idx]
+                                if abs(implied_paid_price - prices[sibling_idx]) <= max(0.01, prices[sibling_idx] * 0.015):
+                                    possible_paid_rows.append((paid_idx, implied_paid_price))
+                            if len(possible_paid_rows) == 1:
+                                paid_idx, paid_price = possible_paid_rows[0]
+                                bonus_idx = 1 - paid_idx
+                                rows_data[bonus_idx]['unit_price_no_vat'] = 0.0
+                                rows_data[bonus_idx]['net_line_total'] = 0.0
+                                rows_data[paid_idx]['unit_price_no_vat'] = paid_price
+                                rows_data[paid_idx]['net_line_total'] = invoice_net_total
                     unmatched_for_ai = []
                     resolved = {}
 
