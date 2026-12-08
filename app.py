@@ -1,35 +1,34 @@
-import os
 import io
-import re
 import json
+import os
+import re
 import time
 import base64
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Optional
+
 import pandas as pd
 import streamlit as st
 from PIL import Image
 from pydantic import BaseModel, Field
-from typing import List, Optional
 from google import genai
 from google.genai import types
 
-try:
-    from icash_api import ICashClient
-except ImportError:
-    ICashClient = None
+from icash_api import ICashClient
 
 st.set_page_config(
     page_title="Импорт на фактури -> I-CASH",
     page_icon="🧾",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# ---------------------------------------------------------
-# 1. ИНИЦИАЛИЗАЦИЯ НА КЛЮЧОВЕ И ВРЪЗКА С GITHUB
-# ---------------------------------------------------------
+RULES_FILE = "rules.txt"
+DEFAULT_NOMEN_FILES = ["nomenklatura.xls", "nomenklatura.xlsx"]
+
+
 def get_secret(key: str, default: str = "") -> str:
     try:
         if key in st.secrets:
@@ -38,838 +37,799 @@ def get_secret(key: str, default: str = "") -> str:
         pass
     return os.environ.get(key, default).strip()
 
-GEMINI_API_KEY = get_secret("GEMINI_API_KEY")
-ICASH_API_KEY = get_secret("ICASH_API_KEY")
-ICASH_SECRET_KEY = get_secret("ICASH_SECRET_KEY")
-ICASH_STOCK_ID = get_secret("ICASH_STOCK_ID", "20956")
-ICASH_USER_ID = get_secret("ICASH_USER_ID", "2")
-GITHUB_TOKEN = get_secret("GITHUB_TOKEN")
-GITHUB_REPO = get_secret("GITHUB_REPO", "sa9026mm/fakturi-import")
 
-DEFAULT_RULES = """- Всички разфасовки 3л на Шато Карнобат влизат под Арт № 10.
-- Всички сортове Вино Сайкъл 750мл влизат под Арт № 18.
-- Трапезна вода Сердика липсва в номенклатурата -> остави Арт № празен."""
-
-def load_rules_from_disk() -> str:
-    if os.path.exists("rules.txt"):
+def load_rules() -> str:
+    if os.path.exists(RULES_FILE):
         try:
-            with open("rules.txt", "r", encoding="utf-8") as f:
-                txt = f.read().strip()
-                if txt:
-                    return txt
+            with open(RULES_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip()
         except Exception:
             pass
-    return DEFAULT_RULES
+    return ""
+
+
+def save_rules_local(rules_text: str) -> None:
+    with open(RULES_FILE, "w", encoding="utf-8") as f:
+        f.write(rules_text.strip() + "\n")
+
 
 def save_rules_to_github(rules_text: str) -> tuple[bool, str]:
-    try:
-        with open("rules.txt", "w", encoding="utf-8") as f:
-            f.write(rules_text.strip() + "\n")
-    except Exception as e:
-        return False, f"Локална грешка при запис: {e}"
-
-    if not GITHUB_TOKEN:
-        return False, "Липсва GITHUB_TOKEN в Secrets (записано само временно)."
-
-    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/rules.txt"
+    token = get_secret("GITHUB_TOKEN")
+    if not token:
+        return False, "Липсва GITHUB_TOKEN в Secrets."
+    repo = get_secret("GITHUB_REPO", "sa9026mm/fakturi-import")
+    branch = get_secret("GITHUB_BRANCH", "main")
+    api_url = f"https://api.github.com/repos/{repo}/contents/{RULES_FILE}"
     headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "Streamlit-Fakturi-App"
+        "User-Agent": "fakturi-import-app",
     }
 
     sha = None
     try:
-        req = urllib.request.Request(api_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        req = urllib.request.Request(f"{api_url}?ref={branch}", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             sha = data.get("sha")
     except urllib.error.HTTPError as e:
         if e.code != 404:
-            return False, f"Грешка при четене от GitHub: HTTP {e.code}"
+            return False, f"GitHub грешка при четене ({e.code}): {e.reason}"
     except Exception as e:
-        return False, f"Мрежова грешка към GitHub: {e}"
+        return False, f"Грешка при връзка с GitHub: {e}"
 
-    payload = {
-        "message": "Auto-update rules.txt from Streamlit app",
-        "content": base64.b64encode((rules_text.strip() + "\n").encode("utf-8")).decode("utf-8"),
-        "branch": "main"
+    content_b64 = base64.b64encode((rules_text.strip() + "\n").encode("utf-8")).decode("utf-8")
+    payload: Dict[str, Any] = {
+        "message": "Update rules.txt via Streamlit app",
+        "content": content_b64,
+        "branch": branch,
     }
     if sha:
         payload["sha"] = sha
 
     try:
-        req_put = urllib.request.Request(
+        req = urllib.request.Request(
             api_url,
             data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="PUT"
+            headers={**headers, "Content-Type": "application/json"},
+            method="PUT",
         )
-        with urllib.request.urlopen(req_put, timeout=12) as resp_put:
-            if resp_put.status in (200, 201):
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status in (200, 201):
                 return True, "Запазено завинаги в GitHub!"
-            return False, f"Неочакван статус от GitHub: {resp_put.status}"
+            return False, f"Неочакван статус от GitHub: {resp.status}"
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        return False, f"Грешка при запис в GitHub: HTTP {e.code} {err_body[:120]}"
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8")
+        except Exception:
+            pass
+        return False, f"Грешка при запис в GitHub: HTTP Error {e.code}: {e.reason} {err_body[:120]}"
     except Exception as e:
-        return False, f"Грешка при връзка с GitHub: {e}"
+        return False, f"Грешка при запис в GitHub: {e}"
 
-if "rules_text" not in st.session_state:
-    st.session_state["rules_text"] = load_rules_from_disk()
-if "processed_docs" not in st.session_state:
-    st.session_state["processed_docs"] = []
-if "icash_client" not in st.session_state:
-    st.session_state["icash_client"] = None
-if "icash_partners" not in st.session_state:
-    st.session_state["icash_partners"] = []
 
-# ---------------------------------------------------------
-# 2. НОРМАЛИЗАЦИЯ, ТРАНСЛИТЕРАЦИЯ И ТЪРСЕНЕ В НОМЕНКЛАТУРА
-# ---------------------------------------------------------
-CYR_TO_LAT = {
-    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ж': 'zh',
-    'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm', 'н': 'n',
-    'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u', 'ф': 'f',
-    'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'sht', 'ъ': 'a', 'ь': 'y',
-    'ю': 'yu', 'я': 'ya'
-}
-
-BRAND_SYNONYMS = {
-    "бейк ролс": "bake rolls",
-    "севън дейс": "7 days 7days",
-    "барни": "barni",
-    "тук": "tuc",
-    "милка": "milka",
-    "орео": "oreo",
-    "сникърс": "snickers",
-    "марс": "mars",
-    "туикс": "twix",
-    "баунти": "bounty",
-    "кит кат": "kitkat kit kat",
-    "нескафе": "nescafe",
-    "якобс": "jacobs",
-    "липтон": "lipton",
-    "нести": "nestea",
-    "фюзтий": "fuzetea fuze tea",
-    "монстър": "monster",
-    "хелл": "hell хел",
-    "хел": "hell хел",
-    "ксиксо": "xixo хихо",
-    "хихо": "xixo хихо",
-    "айс кофи": "ice coffee хел кафе",
-    "ариана": "ariana",
-    "загорка": "zagorka",
-    "шуменско": "shumensko",
-    "пиринско": "pirinsko",
-    "старопрамен": "staropramen",
-    "хайнекен": "heineken",
-    "девин": "devin",
-    "банкя": "bankya",
-    "велинград": "velingrad",
-    "горна баня": "gorna banya",
-    "пепси": "pepsi",
-    "миринда": "mirinda",
-    "кока кола": "coca cola",
-    "фанта": "fanta",
-    "спрайт": "sprite",
-    "швепс": "schweppes",
-    "ббб": "bbb",
-    "лото": "lotto",
-    "чизи": "chizi cheezy",
-    "юлкер": "ulker",
-    "лоакер": "loacker",
-    "лаваца": "lavazza",
-    "мизо": "mizo",
-    "бианчи": "bianchi",
-    "чио": "chio",
-    "лейс": "lays lay's",
-    "фитспо": "fitspo fit spo",
-    "фит спо": "fitspo fit spo",
-}
-
-def clean_supplier_prefix(name: str) -> str:
-    s = str(name or "").strip()
-    s = re.sub(r"^\d{5,7}\s+", "", s)
-    s = re.sub(r"/\s*\d+\s*$", "", s)
-    s = re.sub(r"\(\s*\d+\s*/\s*[кk]\s*\)", "", s, flags=re.IGNORECASE)
-    replacements = [
-        (r"\bВА\s+Б\.ЕМИ\b", "Еми Млечен Крем"),
-        (r"\bВА\s+Б\.ЛОКУМКИ\b", "Суит Локумки"),
-        (r"\bВ-ЛА\b", "Вафла"),
-        (r"\bВ\.НАЯ\b", "Вафла Ная"),
-        (r"\bПР\b", "Престиж"),
-        (r"\bБ-С\b", "Бисквити"),
-        (r"\bТЕЧ\.ШОКОЛАД\b", "Течен шоколад"),
-        (r"\bКЪМ\.\b", "Шоколад"),
-        (r"\bШ-Д\b", "Шоколад"),
-        (r"\bБ-ТИ\b", "Бисквити"),
-        (r"\bБ-КИ\b", "Бисквити"),
-        (r"\bКР-Н\b", "Кроасан"),
-        (r"\bВАФ\.\b", "Вафла"),
-        (r"\bМИН\.ВОДА\b", "Минерална вода"),
-    ]
-    for pat, rep in replacements:
-        s = re.sub(pat, rep, s, flags=re.IGNORECASE)
-    return s.strip()
-
-def normalize_text(text: str) -> str:
-    t = clean_supplier_prefix(text).lower()
-    for bg, en in BRAND_SYNONYMS.items():
-        if bg in t:
-            t = t + " " + en
-    t = t.replace("0.75л", "750мл").replace("0.75 л", "750мл").replace("0.750", "750мл")
-    t = t.replace("0.7л", "700мл").replace("0.7 л", "700мл").replace("0.700", "700мл")
-    t = t.replace("0.5л", "500мл").replace("0.5 л", "500мл").replace("0.500", "500мл")
-    t = t.replace("0.33л", "330мл").replace("0.33 л", "330мл").replace("0.330", "330мл")
-    t = t.replace("0.25л", "250мл").replace("0.25 л", "250мл").replace("0.250", "250мл")
-    t = t.replace("1.5л", "1500мл").replace("1.5 л", "1500мл").replace("1.500", "1500мл")
-    t = t.replace("1.25л", "1250мл").replace("1.25 л", "1250мл").replace("1.250", "1250мл")
-    t = t.replace("1.2л", "1200мл").replace("1.2 л", "1200мл").replace("1.20", "1200мл")
-    t = t.replace("1.0л", "1000мл 1л").replace("1 л.", "1000мл 1л").replace("1л", "1000мл 1л")
-    t = t.replace("2.0л", "2000мл 2л").replace("2 л", "2000мл 2л").replace("2.00 л", "2000мл 2л")
-    latin = "".join(CYR_TO_LAT.get(ch, ch) for ch in t)
-    combined = f"{t} {latin}"
-    combined = re.sub(r"[^a-zа-я0-9]+", " ", combined)
-    return combined.strip()
-
-def load_nomenclature_df(uploaded_file=None) -> pd.DataFrame:
+@st.cache_data(show_spinner=False)
+def load_nomenclature(file_bytes: Optional[bytes] = None, filename: str = "") -> pd.DataFrame:
     df = None
-    if uploaded_file is not None:
-        name = uploaded_file.name.lower()
-        if name.endswith(".csv"):
-            df = pd.read_csv(uploaded_file)
+    if file_bytes is not None:
+        buf = io.BytesIO(file_bytes)
+        if filename.lower().endswith(".csv"):
+            df = pd.read_csv(buf)
         else:
-            df = pd.read_excel(uploaded_file)
+            df = pd.read_excel(buf)
     else:
-        for fname in ["nomenklatura.xlsx", "nomenklatura.xls", "nomenklatura.csv"]:
-            if os.path.exists(fname):
-                if fname.endswith(".csv"):
-                    df = pd.read_csv(fname)
-                else:
-                    df = pd.read_excel(fname)
+        for path in DEFAULT_NOMEN_FILES:
+            if os.path.exists(path):
+                df = pd.read_excel(path)
                 break
     if df is None or df.empty:
-        return pd.DataFrame(columns=["art_no", "name", "norm"])
+        return pd.DataFrame(columns=["code", "name", "barcode", "sell_price"])
 
     cols = list(df.columns)
     code_col = cols[0]
     name_col = cols[1] if len(cols) > 1 else cols[0]
+    barcode_col = None
+    sell_col = None
+
     for c in cols:
-        cl = str(c).lower()
-        if any(k in cl for k in ["код", "арт", "номер", "code", "id", "sku"]):
-            code_col = c
-            break
-    for c in cols:
-        cl = str(c).lower()
-        if c != code_col and any(k in cl for k in ["име", "наименование", "артикул", "стока", "name", "title"]):
+        cl = str(c).lower().strip()
+        if any(k in cl for k in ["код", "арт", "номер", "code", "id"]):
+            if code_col == cols[0]:
+                code_col = c
+        if any(k in cl for k in ["наименование", "име", "артикул", "стока", "name"]):
             name_col = c
-            break
+        if any(k in cl for k in ["баркод", "barcode", "ean"]):
+            barcode_col = c
+        if any(k in cl for k in ["продаж", "цена", "price", "ддс"]):
+            if sell_col is None:
+                sell_col = c
 
-    res = pd.DataFrame()
-    res["art_no"] = df[code_col].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
-    res["name"] = df[name_col].astype(str).str.strip()
-    res = res[res["art_no"].notna() & (res["art_no"] != "") & (res["art_no"] != "nan")]
-    res = res[res["name"].notna() & (res["name"] != "") & (res["name"] != "nan")]
-    res = res.drop_duplicates(subset=["art_no"]).reset_index(drop=True)
-    res["norm"] = res["name"].apply(normalize_text)
-    return res
+    out = pd.DataFrame()
+    out["code"] = df[code_col].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+    out["name"] = df[name_col].astype(str).str.strip()
+    out["barcode"] = df[barcode_col].astype(str).str.strip().replace("nan", "") if barcode_col else ""
+    out["sell_price"] = pd.to_numeric(df[sell_col], errors="coerce").fillna(0.0) if sell_col else 0.0
+    out = out[out["code"].notna() & (out["code"] != "") & (out["code"] != "nan")].drop_duplicates(subset=["code"]).reset_index(drop=True)
+    return out
 
-def get_top_candidates(doc_items: List[str], nom_df: pd.DataFrame, top_k: int = 85) -> List[tuple[str, str]]:
-    if nom_df.empty:
-        return []
-    doc_tokens = set()
-    for item in doc_items:
-        for tok in normalize_text(item).split():
-            if len(tok) >= 2:
-                doc_tokens.add(tok)
 
-    scores = []
-    for row in nom_df.itertuples(index=False):
-        n_tokens = set(row.norm.split())
-        overlap = len(doc_tokens & n_tokens)
-        partial = 0
-        for dt in doc_tokens:
-            if len(dt) >= 4 and any(dt in nt or nt in dt for nt in n_tokens if len(nt) >= 4):
-                partial += 0.5
-        total_score = overlap * 2.0 + partial
-        if total_score > 0:
-            scores.append((total_score, row.art_no, row.name))
+def normalize_for_prompt(text: str) -> str:
+    t = str(text or "").strip()
+    t = re.sub(r"^\d{5,8}\s+", "", t)
+    t = re.sub(r"/\s*(?:12|20|24|30|48)\s*$", "", t)
+    replacements = [
+        (r"\bВА\s+Б\.", "Бисквити "),
+        (r"\bВ-ЛА\b", "Вафла"),
+        (r"\bВ\.НАЯ\b", "Вафла Ная"),
+        (r"\bПР\s+", "Престиж "),
+        (r"\bБ-С\b", "Бисквити"),
+        (r"\bТЕЧ\.ШОКОЛАД\b", "Течен шоколад"),
+        (r"\bКСИКСО\b", "Хихо XIXO"),
+        (r"\bХЕЛЛ\b", "Хел HELL"),
+        (r"\bАЙС КОФИ\b", "Хел Кафе Ice Coffee"),
+        (r"\bМОНСТЪР\b", "Monster Монстър"),
+        (r"\bФЮЗТИЙ\b", "Fuzetea Фюзтий"),
+        (r"\bЧИЗИ\b", "Чизи Chizi Cheezy"),
+        (r"\bЮЛКЕР\b", "Юлкер Ulker"),
+        (r"\bЛОТО\b", "Лото Lotto"),
+    ]
+    for pat, rep in replacements:
+        t = re.sub(pat, rep, t, flags=re.IGNORECASE)
+    return t.strip()
 
-    scores.sort(key=lambda x: x[0], reverse=True)
-    selected = [(art, name) for _, art, name in scores[:top_k]]
 
-    essential_ids = {"1", "4", "10", "18"}
-    existing = {a for a, _ in selected}
-    for eid in essential_ids - existing:
-        match = nom_df[nom_df["art_no"] == eid]
-        if not match.empty:
-            selected.append((eid, match.iloc[0]["name"]))
-
-    return selected
-
-# ---------------------------------------------------------
-# 3. СПЕЦИАЛНИ ПРАВИЛА ЗА РАЗФАСОВКИ (БИАНЧИ, МЛЯКО, ДОЗИ, МЕД, СМЕТАНА)
-# ---------------------------------------------------------
-def apply_special_pack_rules(raw_name: str, art_no: Optional[str], nom_name: str, qty: float, unit_price_no_vat: float) -> tuple[Optional[str], str, float, float]:
-    txt = f"{raw_name} {nom_name}".lower()
-    art_str = str(art_no).strip() if art_no else ""
-
-    # 1. Кафе Бианчи 1кг -> 140 бр. под Арт № 1
-    if ("бианчи" in txt or "bianchi" in txt) and any(k in txt for k in ["1кг", "1 кг", "1.0кг", "1.0 кг", "1000г", "1000 г", "1000гр", "1000 гр"]) or art_str == "1":
-        if any(k in txt for k in ["1кг", "1 кг", "1.0кг", "1.0 кг", "1000г", "1000 г", "1000гр", "1000 гр"]) and qty < 50:
-            qty = round(qty * 140, 4)
-            unit_price_no_vat = round(unit_price_no_vat / 140, 6) if unit_price_no_vat > 0 else 0.0
-        art_str = "1"
-        if not nom_name:
-            nom_name = "Кафе Бианчи"
-
-    # 2. Мляко 1л / Mizo barista 1л -> 20 бр. под Арт № 4
-    elif (("mizo" in txt or "мизо" in txt or "мляко" in txt or "milk" in txt) and any(k in txt for k in ["1л", "1 л", "1.0л", "1.0 л", "1000мл", "1000 мл"])) or art_str == "4":
-        if any(k in txt for k in ["1л", "1 л", "1.0л", "1.0 л", "1000мл", "1000 мл"]) and qty < 150:
-            qty = round(qty * 20, 4)
-            unit_price_no_vat = round(unit_price_no_vat / 20, 6) if unit_price_no_vat > 0 else 0.0
-        art_str = "4"
-        if not nom_name:
-            nom_name = "Мляко 50мл"
-
-    # 3. Кафе Лаваца дози 100 бр. -> умножи по 100
-    elif ("лаваца" in txt or "lavazza" in txt) and ("доз" in txt or "dose" in txt or "100" in raw_name.lower()):
-        if "100" in raw_name.lower() and qty < 50:
-            qty = round(qty * 100, 4)
-            unit_price_no_vat = round(unit_price_no_vat / 100, 6) if unit_price_no_vat > 0 else 0.0
-
-    # 4. Мед 30 бр. -> умножи по 30
-    elif "мед" in raw_name.lower() and "30" in raw_name.lower():
-        if qty < 25:
-            qty = round(qty * 30, 4)
-            unit_price_no_vat = round(unit_price_no_vat / 30, 6) if unit_price_no_vat > 0 else 0.0
-
-    # 5. Сметана айриш 10 бр. -> умножи по 10
-    elif ("сметана" in raw_name.lower() and ("айриш" in raw_name.lower() or "irish" in raw_name.lower() or "митрам" in raw_name.lower())) and "10" in raw_name.lower():
-        if qty < 50:
-            qty = round(qty * 10, 4)
-            unit_price_no_vat = round(unit_price_no_vat / 10, 6) if unit_price_no_vat > 0 else 0.0
-
-    return (art_str if art_str else None), nom_name, qty, unit_price_no_vat
-
-# ---------------------------------------------------------
-# 4. PYDANTIC СХЕМИ ЗА GEMINI (С БОЛТ ЗА 100% ОТСТЪПКА И БОНУС РЕДОВЕ)
-# ---------------------------------------------------------
 class ExtractedRow(BaseModel):
     row_no: int = Field(description="Пореден номер на реда от фактурата (1, 2, 3...)")
-    raw_name: str = Field(description="Точното наименование на стоката от фактурата")
-    raw_qty: float = Field(description="Количеството от колона Количество/Брой на фактурата (напр. 2, 10, 5)")
-    pieces_per_pack: int = Field(
+    raw_name: str = Field(description="Точното наименование на артикула от фактурата")
+    barcode: str = Field(default="", description="Баркод ако е изписан на реда, иначе празен низ")
+    printed_qty: float = Field(description="Количеството точно както е отпечатано в колоната за количество на фактурата")
+    pack_multiplier: int = Field(
         default=1,
-        description="Само ако колона Количество е в КАШОНИ/СТЕКОВЕ и цената в колона Ед. цена е за ЦЕЛИЯ кашон (напр. Кока-Кола 1 стек = 11.50 EUR за 12 бр.), запиши 12. Ако цената вече е за 1 бройка (напр. Чио Чипс 2 бр. по 1.247 EUR, дори да пише (10/k) в името), запиши 1!"
+        description="Брой единични бройки в стек/кашон САМО когато фактурата се отчита в стекове/кашони (напр. 1 стек с /X 6/ или /X 12/ или /X 24/ и цената на реда е за целия стек). Ако фактурата е вече в единични бройки (напр. при (10/k) но количеството е 2 или 10 бр. и цената е за 1 брой), сложи 1.",
     )
-    unit_price_no_vat: float = Field(
-        description="Единична цена БЕЗ ДДС след всички отстъпки. ВАЖНО: Ако редът е бонус/подарък, има 100% отстъпка (в колона Отст.% пише 100 или 100.00, или под него има ред '100% Търг. Отстъпка', или в колона Сума/Стойност пише 0.00), ЗАДЪЛЖИТЕЛНО върни 0.0!"
-    )
-    line_total_no_vat: float = Field(
-        default=0.0,
-        description="Крайната нетна сума/стойност на реда без ДДС от последната колона Сума/Стойност (0.0 при бонус или 100% отстъпка)."
-    )
-    is_bonus_or_100_discount: bool = Field(
-        default=False,
-        description="True само ако артикулът е бонус/подарък, има 100% отстъпка или крайната му сума на реда е 0.00."
-    )
+    unit_price_on_invoice: float = Field(description="Единичната цена без ДДС отпечатана на реда (или 0 ако е 100% отстъпка / бонус)")
+    line_total_no_vat: float = Field(description="Крайната сума/стойност без ДДС на този ред (след отстъпки, 0 ако има 100% отстъпка или редът отдолу вади 100% търговска отстъпка)")
+    is_bonus_zero: bool = Field(default=False, description="True ако редът е бонус/подарък, има 100% отстъпка или редът под него изважда 100% търговска отстъпка и крайната стойност е 0.00")
+
 
 class ExtractedInvoice(BaseModel):
-    invoice_number: str = Field(default="", description="Номер на фактурата/документа")
-    supplier_name: str = Field(default="", description="Име на фирмата ДОСТАВЧИК/ИЗДАТЕЛ (НИКОГА купувача СТЕО 17 ЕООД)")
-    supplier_eik: str = Field(default="", description="ЕИК/БУЛСТАТ на доставчика (НИКОГА 205840843)")
-    currency: str = Field(default="BGN", description="Валута на фактурата: BGN или EUR")
-    rows: List[ExtractedRow]
+    supplier_name: str = Field(default="", description="Името на фирмата ДОСТАВЧИК (издател на фактурата). НИКОГА не слагай купувача СТЕО 17 ЕООД!")
+    supplier_eik: str = Field(default="", description="ЕИК/Булстат на ДОСТАВЧИКА (издателя). НИКОГА не слагай 205840843!")
+    invoice_number: str = Field(default="", description="Номер на фактурата / документа")
+    rows: List[ExtractedRow] = Field(default_factory=list, description="ВСИЧКИ редове със стоки от фактурата от 1 до последния ред преди общата сума")
+
 
 class MatchedItem(BaseModel):
-    row_no: int
-    art_no: Optional[str] = Field(default=None, description="Точният Арт № от предоставения списък или null ако няма съвпадение")
+    row_no: int = Field(description="Пореден номер на реда от списъка")
+    matched_code: str = Field(description="Точният артикулен код от номенклатурата или празен низ ако няма подходящ")
 
-class MatchedInvoice(BaseModel):
-    matches: List[MatchedItem]
 
-# ---------------------------------------------------------
-# 5. ОБРАБОТКА НА ЕДНА ФАКТУРА (БЪРЗ + ПРЕЦИЗЕН РЕЖИМ)
-# ---------------------------------------------------------
-def prepare_image_bytes(file_bytes: bytes, filename: str) -> tuple[bytes, str]:
-    if filename.lower().endswith(".pdf"):
-        return file_bytes, "application/pdf"
+class MatchedResult(BaseModel):
+    matches: List[MatchedItem] = Field(default_factory=list)
+
+
+def get_gemini_client() -> genai.Client:
+    api_key = get_secret("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Липсва GEMINI_API_KEY в Secrets!")
+    return genai.Client(api_key=api_key)
+
+
+def prepare_image_bytes(file_bytes: bytes, max_dim: int = 1500) -> bytes:
     img = Image.open(io.BytesIO(file_bytes))
-    if img.mode in ("RGBA", "P"):
+    if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
-    max_dim = 1450
-    if max(img.size) > max_dim:
-        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=86)
-    return buf.getvalue(), "image/jpeg"
+    elif img.mode == "L":
+        img = img.convert("RGB")
+    w, h = img.size
+    if max(w, h) > max_dim:
+        scale = max_dim / float(max(w, h))
+        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=88, optimize=True)
+    return out.getvalue()
 
-def call_gemini_with_fallback(client: genai.Client, contents, schema, temperature: float = 0.0):
-    models_to_try = ["gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+
+def call_gemini_structured(
+    client: genai.Client,
+    contents: Any,
+    schema: Any,
+    models: List[str],
+    temperature: float = 0.0,
+) -> tuple[Any, str]:
     last_err = None
-    for idx, model_name in enumerate(models_to_try):
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    temperature=temperature,
-                ),
-            )
-            if resp and resp.text:
-                return resp.text, model_name
-        except Exception as e:
-            last_err = e
-            err_s = str(e)
-            if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s:
-                time.sleep(2.5 * (idx + 1))
-            else:
-                time.sleep(0.5)
-    raise RuntimeError(f"Грешка от Gemini API: {last_err}")
+    for model_name in models:
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                        temperature=temperature,
+                    ),
+                )
+                if resp.parsed is not None:
+                    return resp.parsed, model_name
+                if resp.text:
+                    return schema.model_validate_json(resp.text), model_name
+            except Exception as e:
+                last_err = e
+                err_s = str(e)
+                if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s or "503" in err_s or "504" in err_s:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                break
+    raise RuntimeError(f"AI грешка: {last_err}")
 
-def process_single_document(file_name: str, file_bytes: bytes, nom_df: pd.DataFrame, rules_text: str) -> dict:
-    client = genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(api_version="v1alpha")
-    )
-    media_bytes, mime_type = prepare_image_bytes(file_bytes, file_name)
 
-    extract_prompt = """Извлечи ВСИЧКИ номерирани стокови редове от тази фактура/стокова разписка поред (от 1 до последния ред преди общата сума).
-КРИТИЧНИ ПРАВИЛА:
-1. ДОСТАВЧИК: Извлечи фирмата ИЗДАТЕЛ/ДОСТАВЧИК. НИКОГА не взимай получателя 'СТЕО 17 ЕООД' или ЕИК '205840843'.
-2. БОНУС РЕДОВЕ И 100% ОТСТЪПКА (МНОГО ВАЖНО):
-   - Ако на реда в колона 'Отст.%' / 'Арт. отст %' пише 100 или 100.00, или в колона 'Сума' / 'Стойност' пише 0.00, или веднага под реда има ред '100% Търг. Отстъпка' с отрицателна сума:
-     -> Задай `is_bonus_or_100_discount = true`, `unit_price_no_vat = 0.0` и `line_total_no_vat = 0.0`!
-     -> НИКОГА не копирай цената от съседния ред върху бонус ред!
-     -> НИКОГА не добавяй самия ред '100% Търг. Отстъпка' като отделен артикул!
-3. КАШОНИ/СТЕКОВЕ СРЕЩУ БРОЙКИ:
-   - Ако в името пише '(10/k)' или '(20/k)', но на фактурата е фактурирано на БРОЙКИ (напр. Чио Чипс: К-во = 2, Ед. цена = 1.247, Сума = 2.49), остави `raw_qty = 2`, `pieces_per_pack = 1`, `unit_price_no_vat = 1.247`.
-   - Само ако на фактурата е фактуриран 1 КАШОН/СТЕК и цената е за целия кашон (напр. Кока-Кола: К-во = 1, Ед. цена = 11.50 за стек от 12 бр., Сума = 11.50), задай `pieces_per_pack = 12` и раздели цената на 12 (`unit_price_no_vat = 0.9583`).
-4. ПОРЕДНОСТ И МАТЕМАТИКА: Четеш всеки ред от 1 до края без да сливаш еднакви артикули на различни редове (напр. платен ред 10 бр. и отделен бонус ред 2 бр. остават два отделни реда!)."""
+def apply_business_rules(
+    extracted: ExtractedInvoice,
+    code_to_name: Dict[str, str],
+    matched_map: Dict[int, str],
+    rules_text: str,
+) -> pd.DataFrame:
+    records = []
+    for r in extracted.rows:
+        code = str(matched_map.get(r.row_no, "") or "").strip()
+        if code not in code_to_name:
+            code = ""
 
-    raw_json, used_model = call_gemini_with_fallback(
-        client,
-        [types.Part.from_bytes(data=media_bytes, mime_type=mime_type), extract_prompt],
-        ExtractedInvoice,
-        temperature=0.0
-    )
-    extracted = ExtractedInvoice.model_validate_json(raw_json)
+        qty = float(r.printed_qty or 0.0)
+        mult = int(r.pack_multiplier or 1)
+        if mult < 1:
+            mult = 1
+        unit_price = float(r.unit_price_on_invoice or 0.0)
+        line_total = float(r.line_total_no_vat or 0.0)
 
-    # Избор на топ кандидати от номенклатурата за бързо и прецизно свързване
-    doc_item_names = [r.raw_name for r in extracted.rows]
-    candidates = get_top_candidates(doc_item_names, nom_df, top_k=90)
-    catalog_lines = "\n".join([f"{art}: {name}" for art, name in candidates])
-
-    items_for_match = "\n".join([
-        f"Ред {r.row_no}: {clean_supplier_prefix(r.raw_name)} (оригинал: {r.raw_name})"
-        for r in extracted.rows
-    ])
-
-    match_prompt = f"""Свържи всеки ред от фактурата с най-точния Арт № от списъка по-долу.
-СПЕЦИАЛНИ ПРАВИЛА НА ПОТРЕБИТЕЛЯ (СПАЗВАЙ ГИ С ПРЕДИМСТВО):
-{rules_text}
-
-ДОПЪЛНИТЕЛНИ ПРАВИЛА ЗА СЪОТВЕТСТВИЕ:
-- Използвай транслитерация кирилица/латиница (ХЕЛЛ = Хел, КСИКСО = Хихо, ЧИО = Чио, ЛЕЙС = Lay's, ЛОАКЕР = Лоакер, МИЗО = Мляко 50мл Арт № 4, БИАНЧИ 1КГ = Кафе Бианчи Арт № 1).
-- Спазвай точните милилитри и грамажи (250мл != 500мл, 500мл != 700мл, 120гр != 250гр).
-- НИКОГА не свързвай храни/напитки със списания, вестници или нехранителни стоки. Ако няма добро съвпадение, върни null.
-
-СПИСЪК С АРТИКУЛИ ОТ НОМЕНКЛАТУРАТА (Арт №: Име):
-{catalog_lines}
-
-РЕДОВЕ ОТ ФАКТУРАТА:
-{items_for_match}"""
-
-    match_json, _ = call_gemini_with_fallback(
-        client,
-        [match_prompt],
-        MatchedInvoice,
-        temperature=0.0
-    )
-    matched = MatchedInvoice.model_validate_json(match_json)
-    match_map = {m.row_no: m.art_no for m in matched.matches}
-    nom_lookup = dict(zip(nom_df["art_no"], nom_df["name"]))
-
-    final_rows = []
-    for idx, r in enumerate(extracted.rows, start=1):
-        # Гарантирана нулева цена при бонус или 100% отстъпка
-        if r.is_bonus_or_100_discount or (r.line_total_no_vat == 0.0 and r.unit_price_no_vat == 0.0):
-            qty = float(r.raw_qty) * max(1, int(r.pieces_per_pack))
-            price_no_vat = 0.0
+        # Проверка дали редът е бонус / 100% отстъпка
+        if r.is_bonus_zero or (line_total == 0.0 and unit_price == 0.0):
+            if mult > 1 and qty > 0:
+                qty = qty * mult
+            unit_price = 0.0
         else:
-            pack = max(1, int(r.pieces_per_pack))
-            qty = float(r.raw_qty) * pack
-            price_no_vat = float(r.unit_price_no_vat)
-            # Ако моделът е подал цена на кашон без да я раздели на pack, я делим
-            if pack > 1 and r.line_total_no_vat > 0:
-                expected_unit = r.line_total_no_vat / qty
-                if abs(price_no_vat - expected_unit) > 0.02 and abs((price_no_vat / pack) - expected_unit) <= 0.02:
-                    price_no_vat = round(price_no_vat / pack, 6)
-            # Математическа самопроверка при pack == 1 и разминаване на количеството спрямо стойността
-            if pack == 1 and r.line_total_no_vat > 0 and price_no_vat > 0:
-                calc_total = round(qty * price_no_vat, 2)
-                if abs(calc_total - round(r.line_total_no_vat, 2)) > 0.05:
-                    inferred_qty = round(r.line_total_no_vat / price_no_vat)
-                    if inferred_qty > 0 and abs(inferred_qty * price_no_vat - r.line_total_no_vat) <= 0.05:
-                        qty = float(inferred_qty)
+            # Математическа самопроверка по крайната стойност на реда (line_total)
+            if line_total > 0 and unit_price > 0 and qty > 0:
+                # Случай А: фактурата е на стекове (напр. 3 стека x 6 = 18 бр., а ед. цена 4.525 е за 1 бутилка или за стек)
+                if mult > 1:
+                    expected_if_pack_price = qty * unit_price
+                    expected_if_unit_price = qty * mult * unit_price
+                    if abs(expected_if_pack_price - line_total) <= max(0.08, line_total * 0.02):
+                        # Цената на реда е за ЦЕЛИЯ стек -> делим цената на mult и умножаваме к-вото по mult
+                        qty = qty * mult
+                        unit_price = unit_price / mult
+                    elif abs(expected_if_unit_price - line_total) <= max(0.08, line_total * 0.02):
+                        # Цената на реда вече е за 1 бутилка, само умножаваме к-вото по mult
+                        qty = qty * mult
+                    else:
+                        # Резервно изчисление директно от line_total
+                        qty = qty * mult
+                        unit_price = line_total / qty
+                else:
+                    # Случай Б: mult == 1, проверяваме дали количеството не е разместено от съседен ред
+                    expected = qty * unit_price
+                    if abs(expected - line_total) > max(0.10, line_total * 0.03):
+                        inferred_qty = round(line_total / unit_price)
+                        if inferred_qty >= 1 and abs(inferred_qty * unit_price - line_total) <= max(0.08, line_total * 0.02):
+                            qty = float(inferred_qty)
+                    unit_price = line_total / qty if qty > 0 else unit_price
+            elif mult > 1 and qty > 0:
+                qty = qty * mult
+                unit_price = unit_price / mult
 
-        art_no = match_map.get(r.row_no)
-        if art_no is not None:
-            art_no = str(art_no).strip()
-            if art_no not in nom_lookup:
-                art_no = None
+        raw_lower = r.raw_name.lower()
+        nom_name_lower = code_to_name.get(code, "").lower()
 
-        nom_name = nom_lookup.get(art_no, "") if art_no else ""
-        art_no, nom_name, qty, price_no_vat = apply_special_pack_rules(
-            r.raw_name, art_no, nom_name, qty, price_no_vat
+        # Специални правила за разфасовки и преобразуване на мерни единици
+        # 1. Кафе Бианчи 1кг -> 140 бр. код 1
+        if ("бианчи" in raw_lower or "bianchi" in raw_lower) and ("1кг" in raw_lower or "1 кг" in raw_lower or "1000" in raw_lower):
+            if "1" in code_to_name:
+                code = "1"
+            qty = qty * 140.0
+            unit_price = unit_price / 140.0 if unit_price > 0 else 0.0
+
+        # 2. Мляко 1л / Mizo barista 1л -> 20 бр. код 4 (Мляко 50мл)
+        elif (
+            ("mizo" in raw_lower or "мизо" in raw_lower or "мляко" in raw_lower or "milk" in raw_lower)
+            and any(k in raw_lower for k in ["1л", "1 л", "1.0л", "1.0 л", "1000мл", "1000 мл", "barista"])
+        ) or code == "4":
+            if "4" in code_to_name:
+                code = "4"
+            qty = qty * 20.0
+            unit_price = unit_price / 20.0 if unit_price > 0 else 0.0
+
+        # 3. Кафе Лаваца дози по 100 бр.
+        elif ("лаваца" in raw_lower or "lavazza" in raw_lower) and ("дози" in raw_lower or "100" in raw_lower):
+            if qty < 50:
+                qty = qty * 100.0
+                unit_price = unit_price / 100.0 if unit_price > 0 else 0.0
+
+        # 4. Мед 30 бр./15 гр.
+        elif "мед" in raw_lower and "30" in raw_lower:
+            if qty < 30:
+                qty = qty * 30.0
+                unit_price = unit_price / 30.0 if unit_price > 0 else 0.0
+
+        # 5. Сметана айриш / митрам 10 бр./14гр.
+        elif ("сметана" in raw_lower or "айриш" in raw_lower or "митрам" in raw_lower) and ("10" in raw_lower):
+            if qty < 50:
+                qty = qty * 10.0
+                unit_price = unit_price / 10.0 if unit_price > 0 else 0.0
+
+        # Проверка за специално правило за Трапезна вода Сердика без име в номенклатурата
+        if not code and "сердика" in raw_lower and "трапезна" in raw_lower and "317" in code_to_name:
+            code = "317"
+
+        records.append(
+            {
+                "№": r.row_no,
+                "Артикул": code_to_name.get(code, ""),
+                "Артикулен номер": code,
+                "Количество": round(qty, 3) if qty % 1 != 0 else int(qty),
+                "Доставна цена без ДДС": round(unit_price, 4),
+                "_Проверка": r.raw_name,
+                "_Баркод": r.barcode,
+            }
         )
-        if art_no and not nom_name:
-            nom_name = nom_lookup.get(art_no, "")
 
-        price_with_vat = round(price_no_vat * 1.20, 4) if price_no_vat > 0 else 0.0
-        price_no_vat_clean = round(price_no_vat, 4) if price_no_vat > 0 else 0.0
-        qty_clean = int(qty) if float(qty).is_integer() else round(qty, 3)
+    return pd.DataFrame(records)
 
-        final_rows.append({
-            "№": idx,
-            "Артикул": nom_name if nom_name else "",
-            "Количество": qty_clean,
-            "Доставна цена с ДДС": price_with_vat,
-            "Доставна цена без ДДС": price_no_vat_clean,
-            "Артикулен номер": art_no if art_no else "",
-            "_Проверка (Фактура -> Номенклатура)": r.raw_name
-        })
+
+def process_single_document(
+    idx: int,
+    file_name: str,
+    file_bytes: bytes,
+    nomen_catalog_str: str,
+    code_to_name: Dict[str, str],
+    rules_text: str,
+) -> Dict[str, Any]:
+    client = get_gemini_client()
+    is_pdf = file_name.lower().endswith(".pdf")
+
+    if is_pdf:
+        part = types.Part.from_bytes(data=file_bytes, mime_type="application/pdf")
+    else:
+        jpeg_bytes = prepare_image_bytes(file_bytes, max_dim=1500)
+        part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
+
+    extract_prompt = f"""Ти си експерт по счетоводство и разчитане на български фактури и стокови разписки.
+Извлечи ВСИЧКИ редове със стоки от документа от ред 1 до последния ред преди общата сума.
+
+КРИТИЧНИ ПРАВИЛА ПРИ ЧЕТЕНЕ:
+1. ДОСТАВЧИК (supplier_name и supplier_eik): Извлечи фирмата ИЗДАТЕЛ (доставчик) на фактурата. НИКОГА не взимай купувача/получателя "СТЕО 17 ЕООД" или ЕИК "205840843"!
+2. ПЪЛНОТА И ПОРЕДНОСТ: Прочети ВСЕКИ номериран ред от таблицата поред (row_no: 1, 2, 3...). Не пропускай редове по средата и не спирай преди края при повтарящи се подаръчни редове (напр. #ПОД.). Не сливай сходни артикули (напр. различни вкусове Лоакер или Чио Чипс на отделни редове).
+3. КОЛИЧЕСТВО И СТЕКОВЕ (printed_qty и pack_multiplier):
+   - printed_qty е числото в колоната за количество на реда.
+   - Ако фактурата се отчита в СТЕКОВЕ/КАШОНИ (напр. printed_qty=3, а в името пише /X 6/ или /X 12/ или /X 24/ и сумата на реда е за 3 стека), сложи pack_multiplier=6 (или 12, 24).
+   - ВАЖНО ИЗКЛЮЧЕНИЕ: Ако в името пише (10/k) като информация за опаковката (напр. при Чио Чипс), но колоната за количество вече отчита единични бройки (напр. 2 или 10 бр. и цената ~1.247 е за 1 брой), сложи pack_multiplier=1!
+4. БОНУС РЕДОВЕ И 100% ОТСТЪПКА (is_bonus_zero):
+   - Ако редът има "100% отстъпка" (Арт. отст % = 100.00), крайната му сума е 0.00, или веднага под него има отделен ред "100% Търг. Отстъпка" с отрицателна стойност, която нулира реда отгоре: сложи is_bonus_zero=true, line_total_no_vat=0 и НЕ добавяй реда на отстъпката като отделен артикул!
+   - Ако под артикула има частична търговска отстъпка на нов ред, извади я от line_total_no_vat на артикула.
+5. СТОЙНОСТ НА РЕДА (line_total_no_vat): Винаги чети крайната сума без ДДС за съответния ред (от колона Стойност / Сума), за да гарантираш, че количеството не е разместено от съседен ред при таблици с колона Партида.
+"""
+
+    extracted, used_model = call_gemini_structured(
+        client=client,
+        contents=[part, extract_prompt],
+        schema=ExtractedInvoice,
+        models=["gemini-3.1-flash-lite", "gemini-3-flash-preview"],
+        temperature=0.0,
+    )
+
+    items_for_match = []
+    for r in extracted.rows:
+        norm_name = normalize_for_prompt(r.raw_name)
+        items_for_match.append(f"Ред {r.row_no}: {norm_name} (оригинал: {r.raw_name})")
+    items_block = "\n".join(items_for_match)
+
+    match_prompt = f"""Свържи всеки ред от фактурата с най-точния артикулен код от номенклатурата.
+
+СПЕЦИАЛНИ ПРАВИЛА ОТ ПОТРЕБИТЕЛЯ (ПРИОРИТЕТ №1):
+{rules_text if rules_text else "Няма допълнителни правила."}
+
+СТРОГИ ПРАВИЛА ЗА СВЪРЗВАНЕ:
+1. Върни само съществуващ код от списъка по-долу. Ако наистина няма съвпадение, върни "".
+2. ТРАНСЛИТЕРАЦИЯ: Свързвай кирилица и латиница (напр. ХЕЛЛ = Хел/HELL, КСИКСО = Хихо/XIXO, АЙС КОФИ = Хел Кафе, МОНСТЪР = Monster, ФЮЗТИЙ = Fuzetea, ЧИЗИ = Чизи/Chizi, ЛОТО = Лото/Lotto, ДЕЛОС = Делос/Delos).
+3. ТОЧЕН ГРАМАЖ И ОБЕМ: Винаги спазвай милилитрите и грамажите (напр. 250мл != 500мл, 500мл/0.5л != 700мл/0.7л, 120гр != 250гр).
+4. ЧИСТ ВКУС СРЕЩУ ОВКУСЕН: Ако на фактурата пише само "ВОДКА ФЛИРТ 0.5л", свържи я с чиста Водка Флирт 500мл, НИКОГА с овкусена (зелена ябълка, праскова и др.).
+5. ЗАБРАНА ЗА НЕСВЪРЗАНИ КАТЕГОРИИ: Никога не свързвай храни/бисквити/солени крекери с шоколад, вестници, списания или нехранителни стоки.
+
+АРТИКУЛИ ОТ ФАКТУРАТА:
+{items_block}
+
+ПЪЛНА НОМЕНКЛАТУРА (Код: Име):
+{nomen_catalog_str}
+"""
+
+    matched_res, _ = call_gemini_structured(
+        client=client,
+        contents=match_prompt,
+        schema=MatchedResult,
+        models=["gemini-3.1-flash-lite", "gemini-3-flash-preview"],
+        temperature=0.0,
+    )
+
+    matched_map = {m.row_no: m.matched_code for m in matched_res.matches}
+    df_result = apply_business_rules(extracted, code_to_name, matched_map, rules_text)
 
     return {
+        "index": idx,
         "file_name": file_name,
-        "invoice_number": extracted.invoice_number or re.sub(r"\.[^.]+$", "", file_name),
         "supplier_name": extracted.supplier_name,
         "supplier_eik": extracted.supplier_eik,
-        "currency": extracted.currency or "BGN",
+        "invoice_number": extracted.invoice_number,
         "model": used_model,
-        "df": pd.DataFrame(final_rows)
+        "df": df_result,
     }
 
-# ---------------------------------------------------------
-# 6. ПОМОЩНИ ФУНКЦИИ ЗА EXCEL И I-CASH
-# ---------------------------------------------------------
-def build_icash_excel(df: pd.DataFrame) -> bytes:
-    export_df = pd.DataFrame({
-        "Артикулен номер": df["Артикулен номер"],
-        "Артикул": df["Артикул"],
-        "Количество": df["Количество"],
-        "Доставна цена без ДДС": df["Доставна цена без ДДС"],
-        "Доставна цена с ДДС": df["Доставна цена с ДДС"],
-        "Отстъпка %": 0,
-        "ДДС %": 20,
-        "Мярка": "бр.",
-        "Партида": "",
-        "Срок на годност": "",
-        "Баркод": "",
-        "Забележка": df["_Проверка (Фактура -> Номенклатура)"]
-    })
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        export_df.to_excel(writer, index=False, sheet_name="Import")
-    return buf.getvalue()
 
-def match_partner_index(partners: list, supplier_name: str, supplier_eik: str) -> int:
+def build_export_df(df_display: pd.DataFrame, supplier_name: str, invoice_number: str) -> pd.DataFrame:
+    out = pd.DataFrame()
+    out["Артикул"] = df_display["Артикул"]
+    out["Артикулен номер"] = df_display["Артикулен номер"]
+    out["Количество"] = df_display["Количество"]
+    out["Доставна цена без ДДС"] = df_display["Доставна цена без ДДС"]
+    out["Доставчик"] = supplier_name
+    out["Номер на документ"] = invoice_number
+    out["Баркод"] = df_display["_Баркод"] if "_Баркод" in df_display.columns else ""
+    out["Отстъпка %"] = 0.0
+    out["ДДС %"] = 20.0
+    out["Склад"] = get_secret("ICASH_STOCK_ID", "20956")
+    out["Забележка"] = ""
+    out["Оригинално име от фактура"] = df_display["_Проверка"]
+    return out
+
+
+def match_supplier_id(partners: List[Dict[str, Any]], supplier_name: str, supplier_eik: str) -> Optional[int]:
     if not partners:
-        return 0
+        return None
     eik_clean = re.sub(r"\D", "", str(supplier_eik or ""))
-    sup_clean = re.sub(r"[^a-zа-я0-9]+", " ", str(supplier_name or "").lower()).strip()
-
-    if eik_clean and len(eik_clean) >= 9:
-        for i, p in enumerate(partners):
-            p_eik = re.sub(r"\D", "", str(p.get("bulstat") or p.get("eik") or p.get("vat_number") or ""))
-            if eik_clean in p_eik or (p_eik and p_eik in eik_clean):
-                return i
-
-    if sup_clean:
-        sup_tokens = {t for t in sup_clean.split() if len(t) >= 3 and t not in {"еоод", "оод", "еад", "ад", "ет"}}
-        best_i, best_score = 0, 0
-        for i, p in enumerate(partners):
-            p_name = re.sub(r"[^a-zа-я0-9]+", " ", str(p.get("name", "")).lower())
-            p_tokens = set(p_name.split())
-            score = len(sup_tokens & p_tokens)
+    if eik_clean:
+        for p in partners:
+            p_eik = re.sub(r"\D", "", str(p.get("eik") or p.get("bulstat") or p.get("vat_number") or ""))
+            if p_eik and eik_clean in p_eik:
+                return int(p["id"])
+    name_clean = re.sub(r"[^а-яa-z0-9\s]", " ", str(supplier_name or "").lower()).strip()
+    tokens = [w for w in name_clean.split() if len(w) > 2 and w not in ("оод", "еоод", "еад", "ет", "сд")]
+    if tokens:
+        best_id = None
+        best_score = 0
+        for p in partners:
+            p_name = str(p.get("name") or "").lower()
+            score = sum(1 for t in tokens if t in p_name)
             if score > best_score:
                 best_score = score
-                best_i = i
+                best_id = int(p["id"])
         if best_score > 0:
-            return best_i
-    return 0
+            return best_id
+    return None
 
-def send_single_doc_to_icash(client, doc: dict, partner_id: int) -> tuple[bool, str]:
-    df = doc["df"]
-    valid_rows = df[df["Артикулен номер"].astype(str).str.strip() != ""]
-    if valid_rows.empty:
-        return False, "Няма редове с попълнен Артикулен номер."
 
-    items_payload = []
-    for r in valid_rows.itertuples(index=False):
-        items_payload.append({
-            "article_id": str(r[5]).strip(),
-            "quantity": float(r[2]),
-            "price": float(r[4]),
-            "name": str(r[1])
-        })
-
-    try:
-        res = client.create_delivery_draft(
-            partner_id=partner_id,
-            invoice_number=str(doc["invoice_number"]),
-            items=items_payload
+def send_invoice_to_icash(
+    client: ICashClient,
+    df_doc: pd.DataFrame,
+    partner_id: int,
+    invoice_number: str,
+) -> tuple[bool, str]:
+    items = []
+    skipped = 0
+    for _, row in df_doc.iterrows():
+        code = str(row.get("Артикулен номер", "")).strip()
+        qty = float(row.get("Количество", 0) or 0)
+        price = float(row.get("Доставна цена без ДДС", 0) or 0)
+        if not code or qty <= 0:
+            skipped += 1
+            continue
+        items.append(
+            {
+                "product_code": code,
+                "quantity": qty,
+                "price": price,
+            }
         )
-        return True, str(res)
-    except Exception as e:
-        return False, f"Грешка при запис в I-CASH: {e}"
+    if not items:
+        return False, "Няма валидни редове с попълнен Артикулен номер и Количество > 0."
 
-# ---------------------------------------------------------
-# 7. СТРАНИЧНО МЕНЮ (SIDEBAR)
-# ---------------------------------------------------------
+    res = client.create_purchase_draft(
+        partner_id=partner_id,
+        items=items,
+        document_number=invoice_number or "",
+    )
+    if isinstance(res, dict) and res.get("success"):
+        op_id = res.get("operation_id") or res.get("id") or ""
+        warn_list = res.get("warnings") or []
+        msg = f"Създадена чернова № {op_id} ({len(items)} артикула)."
+        if skipped:
+            msg += f" Пропуснати без код: {skipped}."
+        if warn_list:
+            msg += " Предупреждения: " + "; ".join(str(w) for w in warn_list[:3])
+        return True, msg
+    err = res.get("error") if isinstance(res, dict) else str(res)
+    return False, f"Грешка от I-CASH: {err}"
+
+
+# --- SIDEBAR ---
 with st.sidebar:
-    if GEMINI_API_KEY:
-        st.success("Google Gemini API Key: Активен ✅")
-    else:
-        st.error("Липсва GEMINI_API_KEY в Secrets!")
+    st.header("⚙️ Настройки")
 
     st.subheader("1. Номенклатура")
-    uploaded_nom = st.file_uploader("Качете актуална номенклатура (CSV, XLS или XLSX)", type=["csv", "xls", "xlsx"])
-    nom_df = load_nomenclature_df(uploaded_nom)
-    if not nom_df.empty:
-        st.info(f"Използва се локален nomenklatura.xls ({len(nom_df)} артикула)")
+    uploaded_nomen = st.file_uploader("Качи нов XLS/XLSX/CSV (по желание)", type=["xls", "xlsx", "csv"], key="nomen_up")
+    if uploaded_nomen is not None:
+        df_nomen = load_nomenclature(uploaded_nomen.getvalue(), uploaded_nomen.name)
     else:
-        st.warning("Няма заредена номенклатура.")
+        df_nomen = load_nomenclature()
+
+    st.success(f"Заредени {len(df_nomen)} артикула от номенклатурата.")
 
     st.subheader("2. Специални правила (Памет)")
+    if "rules_text" not in st.session_state:
+        st.session_state["rules_text"] = load_rules()
+
     edited_rules = st.text_area(
-        "Правила за съответствия и изключения:",
+        "Правила за разпознаване:",
         value=st.session_state["rules_text"],
-        height=160
+        height=180,
+        key="rules_editor",
     )
-    st.session_state["rules_text"] = edited_rules
-
-    if st.button("Запази правилата завинаги", use_container_width=True):
-        ok, msg = save_rules_to_github(edited_rules)
+    if st.button("💾 Запази правилата завинаги", use_container_width=True):
+        st.session_state["rules_text"] = edited_rules
+        save_rules_local(edited_rules)
+        ok, gh_msg = save_rules_to_github(edited_rules)
         if ok:
-            st.success(msg)
+            st.success(gh_msg)
         else:
-            st.warning(msg)
+            st.warning(f"Запазено локално. {gh_msg}")
 
-    st.download_button(
-        label="Изтегли обновения rules.txt",
-        data=(edited_rules.strip() + "\n").encode("utf-8"),
-        file_name="rules.txt",
-        mime="text/plain",
-        use_container_width=True
-    )
+    st.divider()
+    st.subheader("3. Връзка с I-CASH")
+    icash_api_key = get_secret("ICASH_API_KEY")
+    icash_secret_key = get_secret("ICASH_SECRET_KEY")
+    icash_stock_id = get_secret("ICASH_STOCK_ID", "20956")
+    icash_user_id = get_secret("ICASH_USER_ID", "2")
+    icash_base_url = get_secret("ICASH_BASE_URL", "https://api.icash.bg/api/v1")
 
-    st.subheader("3. Връзка с I-CASH (Чернова)")
-    icash_url = st.text_input("I-CASH API URL", value="https://v4.icash.bg/clientapi/v1")
-    if st.button("Свържи се с I-CASH", use_container_width=True):
-        if ICashClient is None:
-            st.error("Липсва файл icash_api.py в хранилището.")
-        elif not ICASH_API_KEY or not ICASH_SECRET_KEY:
+    if st.button("🔌 Свържи се с I-CASH", use_container_width=True):
+        if not icash_api_key or not icash_secret_key:
             st.error("Липсват ICASH_API_KEY или ICASH_SECRET_KEY в Secrets.")
         else:
             try:
                 client = ICashClient(
-                    api_key=ICASH_API_KEY,
-                    secret_key=ICASH_SECRET_KEY,
-                    warehouse_id=int(ICASH_STOCK_ID),
-                    user_id=int(ICASH_USER_ID),
-                    base_url=icash_url
+                    api_key=icash_api_key,
+                    secret_key=icash_secret_key,
+                    warehouse_id=int(icash_stock_id),
+                    user_id=int(icash_user_id),
+                    base_url=icash_base_url,
                 )
-                partners = client.get_partners()
+                partners = client.fetch_partners()
                 st.session_state["icash_client"] = client
-                st.session_state["icash_partners"] = partners
-                st.success(f"Успешна връзка с I-CASH! ({len(partners)} контрагента)")
+                st.session_state["icash_partners"] = partners or []
+                st.success(f"Успешна връзка с I-CASH! ({len(st.session_state['icash_partners'])} доставчика)")
             except Exception as e:
                 st.error(f"Грешка при вход: {e}")
 
-    if st.session_state["icash_client"] is not None:
-        st.caption("Статус I-CASH: Свързан 🟢")
+    if "icash_client" in st.session_state:
+        st.info(f"Активна връзка с I-CASH (Склад: {icash_stock_id})")
 
-# ---------------------------------------------------------
-# 8. ОСНОВЕН ЕКРАН: КАЧВАНЕ, ОБРАБОТКА И РЕДАКЦИЯ
-# ---------------------------------------------------------
+
+# --- MAIN AREA ---
 st.title("🧾 Автоматичен импорт на фактури към I-CASH")
 
+if df_nomen.empty:
+    st.error("Не е намерена номенклатура! Качете nomenklatura.xls в GitHub или в лявото меню.")
+    st.stop()
+
+code_to_name: Dict[str, str] = dict(zip(df_nomen["code"], df_nomen["name"]))
+name_to_code: Dict[str, str] = dict(zip(df_nomen["name"], df_nomen["code"]))
+nomen_options: List[str] = [""] + [f"{r['code']} | {r['name']}" for _, r in df_nomen.iterrows()]
+nomen_catalog_str: str = "\n".join(f"{r['code']}: {r['name']}" for _, r in df_nomen.iterrows())
+
 uploaded_files = st.file_uploader(
-    "Качете една или няколко фактури / стокови разписки (снимки или PDF)",
+    "Качете една или няколко фактури / стокови разписки (JPG, PNG, PDF):",
     type=["jpg", "jpeg", "png", "webp", "pdf"],
-    accept_multiple_files=True
+    accept_multiple_files=True,
 )
 
 if uploaded_files and st.button("🚀 Генерирай файлове за импорт", type="primary"):
-    if not GEMINI_API_KEY:
-        st.error("Моля, добавете GEMINI_API_KEY в Secrets.")
-    elif nom_df.empty:
-        st.error("Моля, заредете номенклатура.")
-    else:
-        total_files = len(uploaded_files)
-        progress_bar = st.progress(0, text=f"Паралелна обработка на {total_files} документа...")
-        results_ordered = [None] * total_files
-        errors = []
+    t0 = time.time()
+    status_box = st.status(f"Паралелна обработка на {len(uploaded_files)} документа...", expanded=True)
+    results_by_idx: Dict[int, Dict[str, Any]] = {}
+    errors: List[str] = []
 
-        max_workers = min(4, total_files)
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_idx = {
-                executor.submit(
-                    process_single_document,
-                    f.name,
-                    f.getvalue(),
-                    nom_df,
-                    st.session_state["rules_text"]
-                ): i
-                for i, f in enumerate(uploaded_files)
-            }
-            completed = 0
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                fname = uploaded_files[idx].name
-                try:
-                    results_ordered[idx] = future.result()
-                except Exception as e:
-                    errors.append(f"Грешка при {fname}: {e}")
-                completed += 1
-                progress_bar.progress(
-                    completed / total_files,
-                    text=f"Обработени {completed} от {total_files} документа..."
-                )
+    max_workers = min(4, len(uploaded_files))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(
+                process_single_document,
+                i,
+                uf.name,
+                uf.getvalue(),
+                nomen_catalog_str,
+                code_to_name,
+                st.session_state.get("rules_text", ""),
+            ): (i, uf.name)
+            for i, uf in enumerate(uploaded_files)
+        }
+        for fut in as_completed(futures):
+            i, fname = futures[fut]
+            try:
+                res = fut.result()
+                results_by_idx[i] = res
+                status_box.write(f"✅ Готов документ {i + 1}/{len(uploaded_files)}: **{fname}** ({len(res['df'])} реда)")
+            except Exception as e:
+                errors.append(f"❌ **{fname}**: {e}")
+                status_box.write(f"❌ Грешка при **{fname}**: {e}")
 
-        progress_bar.empty()
-        for err in errors:
-            st.error(err)
-        st.session_state["processed_docs"] = [r for r in results_ordered if r is not None]
+    ordered_docs = [results_by_idx[i] for i in sorted(results_by_idx.keys())]
+    st.session_state["processed_docs"] = ordered_docs
+    elapsed = round(time.time() - t0, 1)
+    status_box.update(
+        label=f"Готово! Обработени {len(ordered_docs)} от {len(uploaded_files)} документа за {elapsed} сек.",
+        state="complete" if not errors else "error",
+    )
 
-# Показване на обработените документи
-docs = st.session_state.get("processed_docs", [])
+docs: List[Dict[str, Any]] = st.session_state.get("processed_docs", [])
+
 if docs:
-    nom_options = [f"{r.art_no} | {r.name}" for r in nom_df.itertuples(index=False)]
-    nom_map_by_code = {str(r.art_no): str(r.name) for r in nom_df.itertuples(index=False)}
-    partners = st.session_state.get("icash_partners", [])
-    partner_labels = [f"{p.get('name', '')} (ЕИК: {p.get('bulstat') or p.get('eik') or '-'})" for p in partners]
-    selected_partner_ids = {}
+    partners_list: List[Dict[str, Any]] = st.session_state.get("icash_partners", [])
+    partner_labels = ["— Избери доставчик —"] + [
+        f"{p.get('name', '')} (ЕИК: {p.get('eik') or p.get('bulstat') or ''}) [ID:{p.get('id')}]"
+        for p in partners_list
+    ]
+    partner_label_to_id = {
+        f"{p.get('name', '')} (ЕИК: {p.get('eik') or p.get('bulstat') or ''}) [ID:{p.get('id')}]": int(p["id"])
+        for p in partners_list
+    }
 
-    for d_idx, doc in enumerate(docs):
-        st.markdown("---")
-        st.subheader(f"Документ {d_idx + 1}/{len(docs)}: Фактура No {doc['invoice_number']} ({doc['file_name']})")
-        st.caption(
-            f"Валута: {doc['currency']} | Модел: {doc['model']} | "
-            f"Разчетен доставчик: {doc['supplier_name']} | ЕИК: {doc['supplier_eik']}"
-        )
+    selected_partner_ids: Dict[int, Optional[int]] = {}
 
-        df_current = doc["df"]
-        row_labels = [
-            f"Ред {int(r['№'])}: {r['_Проверка (Фактура -> Номенклатура)']}"
-            for _, r in df_current.iterrows()
-        ]
-
-        c1, c2, c3 = st.columns([2, 2, 1])
-        with c1:
-            sel_row_label = st.selectbox(
-                "1. Избери ред от фактурата:",
-                options=row_labels,
-                key=f"sel_row_{d_idx}"
+    for doc_idx, doc in enumerate(docs):
+        st.divider()
+        header_col1, header_col2 = st.columns([3, 2])
+        with header_col1:
+            st.subheader(f"📄 Документ {doc_idx + 1}/{len(docs)}: {doc['file_name']}")
+            st.caption(
+                f"Доставчик: **{doc['supplier_name'] or 'Неразпознат'}** | "
+                f"ЕИК: **{doc['supplier_eik'] or '—'}** | "
+                f"Документ №: **{doc['invoice_number'] or '—'}** | "
+                f"Модел: `{doc['model']}`"
             )
-        with c2:
-            sel_nom_label = st.selectbox(
-                "2. Търси по име или Арт №:",
-                options=[""] + nom_options,
-                index=0,
-                placeholder="Choose an option",
-                key=f"sel_nom_{d_idx}"
-            )
-        with c3:
-            st.write("")
-            st.write("")
-            if st.button("Приложи и запомни", key=f"apply_rule_{d_idx}", use_container_width=True):
-                if sel_row_label and sel_nom_label:
-                    r_num = int(sel_row_label.split(":")[0].replace("Ред", "").strip())
-                    chosen_code = sel_nom_label.split("|")[0].strip()
-                    chosen_name = nom_map_by_code.get(chosen_code, "")
-                    raw_invoice_text = df_current.loc[df_current["№"] == r_num, "_Проверка (Фактура -> Номенклатура)"].values[0]
 
-                    df_current.loc[df_current["№"] == r_num, "Артикулен номер"] = chosen_code
-                    df_current.loc[df_current["№"] == r_num, "Артикул"] = chosen_name
-                    st.session_state["processed_docs"][d_idx]["df"] = df_current
+        with header_col2:
+            if partners_list:
+                auto_id = match_supplier_id(partners_list, doc["supplier_name"], doc["supplier_eik"])
+                default_idx = 0
+                if auto_id is not None:
+                    for idx_opt, lbl in enumerate(partner_labels):
+                        if lbl.endswith(f"[ID:{auto_id}]"):
+                            default_idx = idx_opt
+                            break
+                chosen_partner_lbl = st.selectbox(
+                    "Доставчик в I-CASH:",
+                    options=partner_labels,
+                    index=default_idx,
+                    key=f"partner_sel_{doc_idx}",
+                )
+                selected_partner_ids[doc_idx] = partner_label_to_id.get(chosen_partner_lbl)
+            else:
+                selected_partner_ids[doc_idx] = None
 
-                    new_rule = f"- '{raw_invoice_text}' влиза под Арт № {chosen_code} ({chosen_name})."
-                    if new_rule not in st.session_state["rules_text"]:
-                        st.session_state["rules_text"] = st.session_state["rules_text"].strip() + "\n" + new_rule
-                        ok, msg = save_rules_to_github(st.session_state["rules_text"])
+        df_curr: pd.DataFrame = doc["df"]
+
+        # Бързо обучение на правило за ред от таблицата
+        with st.expander("🧠 Бързо обучение: свържи артикул от фактурата завинаги", expanded=False):
+            c1, c2, c3 = st.columns([2, 3, 1])
+            row_choices = [f"№ {r['№']} | {r['_Проверка']}" for _, r in df_curr.iterrows()]
+            chosen_row_str = c1.selectbox("Ред от фактурата:", row_choices, key=f"learn_row_{doc_idx}")
+            chosen_nom_str = c2.selectbox("Точен артикул от номенклатурата:", nomen_options, key=f"learn_nom_{doc_idx}")
+            if c3.button("✅ Приложи и запомни", key=f"learn_btn_{doc_idx}", use_container_width=True):
+                if chosen_row_str and chosen_nom_str:
+                    r_no = int(chosen_row_str.split("|")[0].replace("№", "").strip())
+                    nom_code, nom_name = chosen_nom_str.split(" | ", 1)
+                    raw_txt = df_curr.loc[df_curr["№"] == r_no, "_Проверка"].values[0]
+
+                    df_curr.loc[df_curr["№"] == r_no, "Артикулен номер"] = nom_code.strip()
+                    df_curr.loc[df_curr["№"] == r_no, "Артикул"] = nom_name.strip()
+                    st.session_state["processed_docs"][doc_idx]["df"] = df_curr
+
+                    new_rule = f'- "{raw_txt}" -> Арт № {nom_code.strip()} ({nom_name.strip()})'
+                    curr_rules = st.session_state.get("rules_text", "")
+                    if new_rule not in curr_rules:
+                        updated_rules = (curr_rules + "\n" + new_rule).strip()
+                        st.session_state["rules_text"] = updated_rules
+                        save_rules_local(updated_rules)
+                        ok, gh_msg = save_rules_to_github(updated_rules)
                         if ok:
-                            st.success(f"Приложено и {msg}")
+                            st.success(f"Приложено и {gh_msg}")
                         else:
-                            st.warning(f"Приложено, но: {msg}")
+                            st.warning(f"Приложено локално. {gh_msg}")
                     st.rerun()
 
-        table_height = (len(df_current) + 1) * 35 + 12
+        display_cols = ["№", "Артикул", "Артикулен номер", "Количество", "Доставна цена без ДДС", "_Проверка"]
+        table_height = max(180, (len(df_curr) + 1) * 35 + 15)
+
         edited_df = st.data_editor(
-            df_current,
-            hide_index=True,
+            df_curr[display_cols],
             use_container_width=True,
             height=table_height,
-            disabled=["№", "_Проверка (Фактура -> Номенклатура)"],
-            key=f"editor_{d_idx}"
+            hide_index=True,
+            disabled=["№"],
+            column_config={
+                "№": st.column_config.NumberColumn("№", width="small"),
+                "Артикул": st.column_config.TextColumn("Артикул", width="large"),
+                "Артикулен номер": st.column_config.TextColumn("Артикулен номер", width="small"),
+                "Количество": st.column_config.NumberColumn("Количество", format="%.3f", width="small"),
+                "Доставна цена без ДДС": st.column_config.NumberColumn("Доставна цена без ДДС", format="%.4f", width="medium"),
+                "_Проверка": st.column_config.TextColumn("_Проверка", width="large"),
+            },
+            key=f"editor_{doc_idx}",
         )
-        st.session_state["processed_docs"][d_idx]["df"] = edited_df
 
-        col_dl, col_icash = st.columns([1, 2])
-        with col_dl:
-            excel_bytes = build_icash_excel(edited_df)
+        # Синхронизиране при ръчна промяна на Артикулен номер в таблицата
+        for i_r in range(len(edited_df)):
+            new_c = str(edited_df.iloc[i_r]["Артикулен номер"] or "").strip()
+            if new_c in code_to_name and not edited_df.iloc[i_r]["Артикул"]:
+                edited_df.iloc[i_r, edited_df.columns.get_loc("Артикул")] = code_to_name[new_c]
+
+        for col_c in display_cols:
+            df_curr[col_c] = edited_df[col_c].values
+        st.session_state["processed_docs"][doc_idx]["df"] = df_curr
+
+        btn_col1, btn_col2 = st.columns([1, 1])
+        export_df = build_export_df(df_curr, doc["supplier_name"], doc["invoice_number"])
+        excel_buf = io.BytesIO()
+        with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
+            export_df.to_excel(writer, index=False, sheet_name="Import")
+
+        with btn_col1:
             st.download_button(
-                label=f"Изтегли import_{doc['invoice_number']}.xlsx",
-                data=excel_bytes,
-                file_name=f"import_{doc['invoice_number']}.xlsx",
+                label=f"📥 Изтегли Excel ({doc['invoice_number'] or doc['file_name']})",
+                data=excel_buf.getvalue(),
+                file_name=f"{doc['invoice_number'] or doc['file_name']}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key=f"dl_{d_idx}"
+                key=f"dl_{doc_idx}",
+                use_container_width=True,
             )
 
-        with col_icash:
-            if st.session_state["icash_client"] is not None and partners:
-                default_p_idx = match_partner_index(partners, doc["supplier_name"], doc["supplier_eik"])
-                p_col1, p_col2 = st.columns([2, 1])
-                with p_col1:
-                    chosen_p_label = st.selectbox(
-                        "Доставчик в I-CASH:",
-                        options=partner_labels,
-                        index=default_p_idx,
-                        key=f"partner_{d_idx}"
-                    )
-                    p_idx = partner_labels.index(chosen_p_label)
-                    selected_partner_ids[d_idx] = partners[p_idx]["id"]
-                with p_col2:
-                    st.write("")
-                    st.write("")
-                    if st.button("Запиши като ЧЕРНОВА", key=f"send_one_{d_idx}", use_container_width=True):
-                        ok, msg = send_single_doc_to_icash(
-                            st.session_state["icash_client"],
-                            st.session_state["processed_docs"][d_idx],
-                            selected_partner_ids[d_idx]
-                        )
-                        if ok:
-                            st.success(f"Готово: {msg}")
-                        else:
-                            st.error(msg)
+        with btn_col2:
+            if "icash_client" in st.session_state:
+                if st.button(f"📤 Изпрати като ЧЕРНОВА в I-CASH (Документ {doc_idx + 1})", key=f"send_{doc_idx}", use_container_width=True):
+                    pid = selected_partner_ids.get(doc_idx)
+                    if not pid:
+                        st.error("Изберете доставчик от падащото меню горе вдясно!")
+                    else:
+                        with st.spinner("Създаване на чернова в I-CASH..."):
+                            ok, msg = send_invoice_to_icash(
+                                st.session_state["icash_client"],
+                                df_curr,
+                                pid,
+                                doc["invoice_number"],
+                            )
+                            if ok:
+                                st.success(msg)
+                            else:
+                                st.error(msg)
 
-    if len(docs) >= 2 and st.session_state["icash_client"] is not None and partners:
-        st.markdown("---")
-        if st.button(
-            f"📦 Запиши ВСИЧКИ {len(docs)} фактури като отделни ЧЕРНОВИ в I-CASH",
-            type="primary",
-            use_container_width=True
-        ):
-            for d_idx, doc in enumerate(st.session_state["processed_docs"]):
-                pid = selected_partner_ids.get(d_idx, partners[0]["id"])
-                ok, msg = send_single_doc_to_icash(st.session_state["icash_client"], doc, pid)
-                if ok:
-                    st.success(f"Фактура No {doc['invoice_number']}: {msg}")
-                else:
-                    st.error(f"Фактура No {doc['invoice_number']}: {msg}")
+    # Масово записване на всички фактури в I-CASH с един клик
+    if len(docs) >= 2 and "icash_client" in st.session_state:
+        st.divider()
+        if st.button(f"🚀 Запиши ВСИЧКИ {len(docs)} фактури като отделни ЧЕРНОВИ в I-CASH", type="primary", use_container_width=True):
+            icash_cl: ICashClient = st.session_state["icash_client"]
+            with st.spinner(f"Създаване на {len(docs)} отделни чернови в I-CASH..."):
+                for doc_idx, doc in enumerate(docs):
+                    pid = selected_partner_ids.get(doc_idx)
+                    if not pid:
+                        st.error(f"Документ {doc_idx + 1} ({doc['file_name']}): Липсва избран доставчик.")
+                        continue
+                    ok, msg = send_invoice_to_icash(
+                        icash_cl,
+                        doc["df"],
+                        pid,
+                        doc["invoice_number"],
+                    )
+                    if ok:
+                        st.success(f"Документ {doc_idx + 1} ({doc['file_name']}): {msg}")
+                    else:
+                        st.error(f"Документ {doc_idx + 1} ({doc['file_name']}): {msg}")
