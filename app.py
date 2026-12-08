@@ -32,6 +32,7 @@ class InvoiceData(BaseModel):
     doc_number: str = Field(description="Invoice or delivery note number")
     supplier_name: str = Field(default="", description="Supplier / issuer company name from the invoice (Доставчик / Изпълнител), NEVER the buyer СТЕО 17")
     currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN'")
+    invoice_net_total: float = Field(default=0.0, description="Invoice taxable base / total amount excluding VAT (Данъчна основа / обща стойност без ДДС). Return 0 only if it cannot be read.")
     rows: list[InvoiceRow]
     doc_date: str = Field(default="", description="Invoice date in YYYY-MM-DD format (e.g. 2026-12-04)")
 
@@ -448,20 +449,48 @@ if st.button("Генерирай файлове за импорт", type="primar
                 content_item = prepare_file(img_file)
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
-1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) as product rows with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-2) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
-3) DISCOUNTS & 100% BONUS LINES:
+1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows as product rows.
+2) EMPTY PRICE/TOTAL CELLS ARE ZERO, NOT COPIED: Read each row's own printed values strictly on its horizontal line. If the unit price and/or amount cell is visibly blank, do NOT copy the value from the row above/below or from another row with the same product. If both cells are blank, treat the row as a free/bonus row: unit_price_no_vat = 0.0 and net_line_total = 0.0. This applies especially when the same product is listed in consecutive rows, one blank (bonus) and one priced. Never invent a price for a blank cell.
+3) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total. Sum the net line totals and compare with invoice_net_total (the tax base / total excluding VAT); correct row alignment and bonus rows if they do not reconcile.
+4) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
    - If there is a partial trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
-4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
+5) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
    - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box (for example: '3' packs of 'ВОДКА ФЛИРТ 0.5л /X 6/' where 1 pack costs 19.48 and total is 58.44 -> raw_qty=3, pieces_per_pack=6, unit_price_no_vat=19.48/6=3.2467).
    - If the invoice already lists individual pieces (e.g. '10' pcs of 'ЛОТО ПИЦА 75 ГР. /X 24/' at 0.675 each = 6.75 total), set pieces_per_pack = 1 and unit_price_no_vat = 0.675!
-5) All prices are WITHOUT VAT, so NEVER divide by 1.20.
-6) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
+6) All prices are WITHOUT VAT, so NEVER divide by 1.20.
+7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
                     data = response_to_dict(response)
                     rows_data = data.get('rows', [])
+                    # Reconcile repeated-item rows against the invoice tax base. If
+                    # removing one earlier duplicate (a common blank-price bonus row)
+                    # makes the line totals match the printed tax base, force it free.
+                    invoice_net_total = float(data.get('invoice_net_total', 0.0) or 0.0)
+                    if invoice_net_total > 0 and len(rows_data) > 1:
+                        row_amounts = []
+                        row_keys = []
+                        for row in rows_data:
+                            qty_for_total = float(row.get('raw_qty', 1) or 0) * max(1, int(row.get('pieces_per_pack', 1) or 1))
+                            unit_price = float(row.get('unit_price_no_vat', 0.0) or 0.0)
+                            printed_total = float(row.get('net_line_total', 0.0) or 0.0)
+                            row_amounts.append(printed_total if printed_total > 0 else qty_for_total * unit_price)
+                            row_keys.append(normalize_text(clean_invoice_item_name(row.get('doc_name', ''))))
+                        current_sum = sum(row_amounts)
+                        if current_sum > invoice_net_total + max(0.05, invoice_net_total * 0.005):
+                            candidates = []
+                            for row_idx, row_amount in enumerate(row_amounts):
+                                if row_amount <= 0 or not row_keys[row_idx]:
+                                    continue
+                                if any(row_keys[other_idx] == row_keys[row_idx] for other_idx in range(row_idx + 1, len(row_keys))):
+                                    remaining = current_sum - row_amount
+                                    if abs(remaining - invoice_net_total) <= max(0.05, invoice_net_total * 0.005):
+                                        candidates.append(row_idx)
+                            if len(candidates) == 1:
+                                bonus_idx = candidates[0]
+                                rows_data[bonus_idx]['unit_price_no_vat'] = 0.0
+                                rows_data[bonus_idx]['net_line_total'] = 0.0
                     unmatched_for_ai = []
                     resolved = {}
 
