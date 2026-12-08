@@ -222,7 +222,7 @@ def apply_unit_conversion(doc_name, art_no, qty, price_no_vat):
     if is_bianchi_1kg and qty > 0 and qty < 50:
         return round(qty * 140.0, 4), round(price_no_vat / 140.0, 4)
 
-    is_milk_1l = ("мляко" in name_norm or "milk" in name_norm or "mizo" in name_norm) and any(k in name_norm for k in ["1л", "1 л", "1.0л", "1000мл", "1000 мл", "barista"])
+    is_milk_1l = ("мляко" in name_norm or "milk" in name_norm) and any(k in name_norm for k in ["1л", "1 л", "1.0л", "1000мл", "1000 мл"])
     if is_milk_1l and qty > 0 and qty < 15:
         return round(qty * 20.0, 4), round(price_no_vat / 20.0, 4)
 
