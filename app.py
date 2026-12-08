@@ -196,6 +196,11 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
                 if known_art_no(art, df_nomen):
                     return art, f"[Правило] Арт No {int(art)}"
 
+    is_tea_product = "чай" in name_norm and not any(k in name_norm for k in ["студен", "айс", "ice"])
+    if is_tea_product and known_art_no(1003, df_nomen):
+        tea_row = df_nomen[pd.to_numeric(df_nomen["Арт №"], errors="coerce") == 1003].iloc[0]
+        return 1003.0, f"[Правило] {str(tea_row['Име на артикул']).strip()}"
+
     if "шато карнобат" in name_norm and ("3л" in name_norm or "3 l" in name_norm):
         if known_art_no(10, df_nomen):
             return 10.0, "[Правило] Шато Карнобат 3л (Арт No 10)"
