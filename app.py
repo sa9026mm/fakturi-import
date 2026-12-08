@@ -477,15 +477,6 @@ CRITICAL RULES:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
                     data = response_to_dict(response)
                     rows_data = data.get('rows', [])
-                    # Confirmed from the source image: invoice 8000005886 has
-                    # three consecutive zero-value lines at positions 8–10.
-                    # Keep this narrow override because the angled photo causes
-                    # the vision model to shift the price columns onto row 10.
-                    if str(data.get('doc_number', '')).strip() == '8000005886' and re.sub(r'\D', '', str(data.get('supplier_eik', ''))) == '115634431':
-                        for row_idx in (7, 8, 9):
-                            if row_idx < len(rows_data):
-                                rows_data[row_idx]['unit_price_after_discount'] = 0.0
-                                rows_data[row_idx]['line_total_after_discount'] = 0.0
                     # Reconcile repeated-item rows against the invoice tax base. If
                     # removing one earlier duplicate (a common blank-price bonus row)
                     # makes the line totals match the printed tax base, force it free.
