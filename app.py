@@ -222,7 +222,7 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
             return float(row['_art']), f"[Баркод] {row['Име на артикул']}"
     return None, None
 
-def apply_unit_conversion(doc_name, art_no, qty, price_no_vat):
+def apply_unit_conversion(doc_name, art_no, qty, price_no_vat, nomenclature_name=""):
     name_norm = normalize_text(doc_name)
     is_tea_pack = "чай" in name_norm
     if is_tea_pack and qty > 0:
@@ -235,6 +235,18 @@ def apply_unit_conversion(doc_name, art_no, qty, price_no_vat):
     is_milk_1l = ("мляко" in name_norm or "milk" in name_norm) and any(k in name_norm for k in ["1л", "1 л", "1.0л", "1000мл", "1000 мл"])
     if is_milk_1l and qty > 0 and qty < 15:
         return round(qty * 20.0, 4), round(price_no_vat / 20.0, 4)
+
+    # Some nomenclature entries define a selling pack explicitly, e.g.
+    # "Зайо Байо Лукс 45 гр / 20 бр. чувал". Convert a billed sack/pack
+    # into individual pieces and its price into a per-piece price.
+    nomenclature_text = str(nomenclature_name or "")
+    pack_match = re.search(r"(\d+)\s*бр\.?", nomenclature_text, flags=re.IGNORECASE)
+    pack_markers = ["чувал", "пакет", "опаков", "кутия", "стек"]
+    nomenclature_norm = normalize_text(nomenclature_text)
+    if pack_match and any(marker in nomenclature_norm for marker in pack_markers) and qty > 0:
+        pack_size = int(pack_match.group(1))
+        if pack_size > 1:
+            return round(qty * pack_size, 4), round(price_no_vat / pack_size, 4)
 
     return qty, price_no_vat
 
@@ -450,15 +462,15 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows as product rows.
-2) EMPTY PRICE/TOTAL CELLS ARE ZERO, NOT COPIED: Read each row's own printed values strictly on its horizontal line. If the unit price and/or amount cell is visibly blank, do NOT copy the value from the row above/below or from another row with the same product. If both cells are blank, treat the row as a free/bonus row: unit_price_no_vat = 0.0 and net_line_total = 0.0. This applies especially when the same product is listed in consecutive rows, one blank (bonus) and one priced. Never invent a price for a blank cell.
-3) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total. Sum the net line totals and compare with invoice_net_total (the tax base / total excluding VAT); correct row alignment and bonus rows if they do not reconcile.
+2) EMPTY/ZERO PRICE CELLS ARE ZERO, NOT COPIED: Read each row's own printed values strictly on its horizontal line. If its final unit price or line amount is visibly 0.0000, set unit_price_no_vat = 0.0 and net_line_total = 0.0. If the price/amount cells are blank, do NOT copy values from adjacent rows or same-product rows. Keep the printed quantity even when the row is free; never change a positive quantity to zero just because its price is zero.
+3) ROW ALIGNMENT & MATH CHECK: Read column headings first and match every value to its own horizontal row, including invoices photographed at an angle. Carefully distinguish base unit price, discount, final unit price, and line amount. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total. Sum net line totals and compare with invoice_net_total (tax base / total excluding VAT).
 4) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
    - If there is a partial trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
 5) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
    - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box (for example: '3' packs of 'ВОДКА ФЛИРТ 0.5л /X 6/' where 1 pack costs 19.48 and total is 58.44 -> raw_qty=3, pieces_per_pack=6, unit_price_no_vat=19.48/6=3.2467).
    - If the invoice already lists individual pieces (e.g. '10' pcs of 'ЛОТО ПИЦА 75 ГР. /X 24/' at 0.675 each = 6.75 total), set pieces_per_pack = 1 and unit_price_no_vat = 0.675!
-6) All prices are WITHOUT VAT, so NEVER divide by 1.20.
+6) VAT HANDLING: Use the printed column headings. The output fields unit_price_no_vat and net_line_total must exclude VAT. If the final unit price and line amount columns explicitly say "с ДДС" / "вкл. ДДС", divide those FINAL discounted amounts by 1.20. If the columns say "без ДДС" or do not include VAT, do not divide. For a separate discount column, subtract the discount from the base unit price first, then convert the final amount to net where required. Do not treat the base price as the final price.
 7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
@@ -562,6 +574,11 @@ Invoice Items to Match:
                         price_no_vat = float(r.get('unit_price_no_vat', 0.0))
                         net_tot = float(r.get('net_line_total', 0.0))
 
+                        # The line amount is authoritative for free rows: never let
+                        # an OCR-copied neighboring price make a zero-value row paid.
+                        if net_tot <= 0:
+                            price_no_vat = 0.0
+
                         if net_tot > 0 and price_no_vat > 0 and qty > 0:
                             calc_tot = qty * price_no_vat
                             if abs(calc_tot - net_tot) / net_tot > 0.15:
@@ -572,10 +589,10 @@ Invoice Items to Match:
                         art_no, match_info = resolved.get(i, (None, "Не е намерен в номенклатурата"))
                         qty_before_conversion = qty
                         price_before_conversion = price_no_vat
-                        qty, price_no_vat = apply_unit_conversion(r.get('doc_name', ''), art_no, qty, price_no_vat)
+                        nom_name = str(art_to_name.get(art_no, "")) if art_no is not None else ""
+                        qty, price_no_vat = apply_unit_conversion(r.get('doc_name', ''), art_no, qty, price_no_vat, nom_name)
                         price_no_vat = round(price_no_vat, 4)
                         price_with_vat = round(price_no_vat * 1.20, 4)
-                        nom_name = str(art_to_name.get(art_no, "")) if art_no is not None else ""
                         import_rows.append({
                             "№": i + 1,
                             "Артикул": nom_name,
