@@ -24,8 +24,8 @@ class InvoiceRow(BaseModel):
     barcode: str = Field(default="", description="Barcode/EAN if printed on invoice, otherwise empty")
     raw_qty: float = Field(description="Quantity printed in the Quantity (К-во / Брой) column on the invoice")
     pieces_per_pack: int = Field(default=1, description="Pieces per pack ONLY if the invoice bills by pack/box AND the unit price printed on the invoice is for the ENTIRE pack/box (e.g. 1 pack of 12 bottles priced at 14.40). If the quantity is already in individual pieces or unit price is for 1 single piece, return 1.")
-    unit_price_no_vat: float = Field(description="Final net unit price WITHOUT VAT for 1 single piece after all discounts. If line has 100% discount or net line total is 0.00, return 0.0. All prices in these invoices are WITHOUT VAT, so NEVER divide by 1.20.")
-    net_line_total: float = Field(default=0.0, description="Final net line total WITHOUT VAT printed in the Total/Amount (Стойност / Сума) column after all discounts (0.0 if bonus/free)")
+    unit_price_after_discount: float = Field(description="Final unit price after discounts exactly as printed, without converting VAT. If the printed final price is zero, return 0.0.")
+    line_total_after_discount: float = Field(default=0.0, description="Final line amount after discounts exactly as printed, without converting VAT (0.0 if bonus/free)")
 
 class InvoiceData(BaseModel):
     supplier_eik: str = Field(default="", description="9-digit EIK / Bulstat of the supplier (ЕИК на доставчика), NOT the buyer СТЕО 17 (205840843)")
@@ -33,6 +33,7 @@ class InvoiceData(BaseModel):
     supplier_name: str = Field(default="", description="Supplier / issuer company name from the invoice (Доставчик / Изпълнител), NEVER the buyer СТЕО 17")
     currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN'")
     invoice_net_total: float = Field(default=0.0, description="Invoice taxable base / total amount excluding VAT (Данъчна основа / обща стойност без ДДС). Return 0 only if it cannot be read.")
+    prices_include_vat: bool = Field(default=False, description="True only if the final unit price and line amount columns explicitly include VAT (e.g. 'с ДДС'); otherwise false.")
     rows: list[InvoiceRow]
     doc_date: str = Field(default="", description="Invoice date in YYYY-MM-DD format (e.g. 2026-12-04)")
 
@@ -462,15 +463,15 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows as product rows.
-2) EMPTY/ZERO PRICE CELLS ARE ZERO, NOT COPIED: Read each row's own printed values strictly on its horizontal line. If its final unit price or line amount is visibly 0.0000, set unit_price_no_vat = 0.0 and net_line_total = 0.0. If the price/amount cells are blank, do NOT copy values from adjacent rows or same-product rows. Keep the printed quantity even when the row is free; never change a positive quantity to zero just because its price is zero.
-3) ROW ALIGNMENT & MATH CHECK: Read column headings first and match every value to its own horizontal row, including invoices photographed at an angle. Carefully distinguish base unit price, discount, final unit price, and line amount. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total. Sum net line totals and compare with invoice_net_total (tax base / total excluding VAT).
+2) EMPTY/ZERO PRICE CELLS ARE ZERO, NOT COPIED: Read each row's own printed values strictly on its horizontal line. If its final unit price or line amount is visibly 0.0000, set unit_price_after_discount = 0.0 and line_total_after_discount = 0.0. If the price/amount cells are blank, do NOT copy values from adjacent rows or same-product rows. Keep the printed quantity even when the row is free; never change a positive quantity to zero just because its price is zero.
+3) ROW ALIGNMENT & MATH CHECK: Read column headings first and match every value to its own horizontal row, including invoices photographed at an angle. Carefully distinguish base unit price, discount, final unit price, and line amount. Use unit_price_after_discount and line_total_after_discount for the final discounted figures exactly as printed. Sum the line totals after converting VAT basis as specified below and compare with invoice_net_total (tax base / total excluding VAT).
 4) DISCOUNTS & 100% BONUS LINES:
-   - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
-   - If there is a partial trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
+   - If a line has 'Арт. отст %' = 100.00 or final 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value, set unit_price_after_discount = 0.0 and line_total_after_discount = 0.0, and DO NOT output the discount line as a separate product!
+   - Use the printed final unit price after discount when present. Do not subtract a discount a second time.
 5) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
-   - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box (for example: '3' packs of 'ВОДКА ФЛИРТ 0.5л /X 6/' where 1 pack costs 19.48 and total is 58.44 -> raw_qty=3, pieces_per_pack=6, unit_price_no_vat=19.48/6=3.2467).
-   - If the invoice already lists individual pieces (e.g. '10' pcs of 'ЛОТО ПИЦА 75 ГР. /X 24/' at 0.675 each = 6.75 total), set pieces_per_pack = 1 and unit_price_no_vat = 0.675!
-6) VAT HANDLING: Use the printed column headings. The output fields unit_price_no_vat and net_line_total must exclude VAT. If the final unit price and line amount columns explicitly say "с ДДС" / "вкл. ДДС", divide those FINAL discounted amounts by 1.20. If the columns say "без ДДС" or do not include VAT, do not divide. For a separate discount column, subtract the discount from the base unit price first, then convert the final amount to net where required. Do not treat the base price as the final price.
+   - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box (for example: '3' packs of 'ВОДКА ФЛИРТ 0.5л /X 6/' where 1 pack costs 19.48 and total is 58.44 -> raw quantity 3, pieces_per_pack 6, printed final unit price 19.48).
+   - If the invoice already lists individual pieces, set pieces_per_pack = 1.
+6) VAT HANDLING: Set prices_include_vat = true only when headings for the FINAL unit price and line amount explicitly say "с ДДС" / "вкл. ДДС"; otherwise false. Return the final discounted unit price and line amount exactly as printed (do not convert VAT in the model). invoice_net_total must be the tax base excluding VAT. The app will convert printed VAT-inclusive values to net exactly once. Use final-price columns, not base-price columns.
 7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
@@ -480,13 +481,15 @@ CRITICAL RULES:
                     # removing one earlier duplicate (a common blank-price bonus row)
                     # makes the line totals match the printed tax base, force it free.
                     invoice_net_total = float(data.get('invoice_net_total', 0.0) or 0.0)
+                    prices_include_vat = bool(data.get('prices_include_vat', False))
+                    vat_divisor = 1.20 if prices_include_vat else 1.0
                     if invoice_net_total > 0 and len(rows_data) > 1:
                         row_amounts = []
                         row_keys = []
                         for row in rows_data:
                             qty_for_total = float(row.get('raw_qty', 1) or 0) * max(1, int(row.get('pieces_per_pack', 1) or 1))
-                            unit_price = float(row.get('unit_price_no_vat', 0.0) or 0.0)
-                            printed_total = float(row.get('net_line_total', 0.0) or 0.0)
+                            unit_price = float(row.get('unit_price_after_discount', 0.0) or 0.0) / vat_divisor
+                            printed_total = float(row.get('line_total_after_discount', 0.0) or 0.0) / vat_divisor
                             row_amounts.append(printed_total if printed_total > 0 else qty_for_total * unit_price)
                             row_keys.append(normalize_text(clean_invoice_item_name(row.get('doc_name', ''))))
                         current_sum = sum(row_amounts)
@@ -501,8 +504,8 @@ CRITICAL RULES:
                                         candidates.append(row_idx)
                             if len(candidates) == 1:
                                 bonus_idx = candidates[0]
-                                rows_data[bonus_idx]['unit_price_no_vat'] = 0.0
-                                rows_data[bonus_idx]['net_line_total'] = 0.0
+                                rows_data[bonus_idx]['unit_price_after_discount'] = 0.0
+                                rows_data[bonus_idx]['line_total_after_discount'] = 0.0
                         # A vision model may misread a blank bonus row by splitting
                         # the invoice total across two identical consecutive items.
                         # For a two-line invoice containing only the same item, test
@@ -513,7 +516,7 @@ CRITICAL RULES:
                                 float(row.get('raw_qty', 1) or 0) * max(1, int(row.get('pieces_per_pack', 1) or 1))
                                 for row in rows_data
                             ]
-                            prices = [float(row.get('unit_price_no_vat', 0.0) or 0.0) for row in rows_data]
+                            prices = [float(row.get('unit_price_after_discount', 0.0) or 0.0) / vat_divisor for row in rows_data]
                             possible_paid_rows = []
                             for paid_idx in range(2):
                                 sibling_idx = 1 - paid_idx
@@ -525,10 +528,10 @@ CRITICAL RULES:
                             if len(possible_paid_rows) == 1:
                                 paid_idx, paid_price = possible_paid_rows[0]
                                 bonus_idx = 1 - paid_idx
-                                rows_data[bonus_idx]['unit_price_no_vat'] = 0.0
-                                rows_data[bonus_idx]['net_line_total'] = 0.0
-                                rows_data[paid_idx]['unit_price_no_vat'] = paid_price
-                                rows_data[paid_idx]['net_line_total'] = invoice_net_total
+                                rows_data[bonus_idx]['unit_price_after_discount'] = 0.0
+                                rows_data[bonus_idx]['line_total_after_discount'] = 0.0
+                                rows_data[paid_idx]['unit_price_after_discount'] = paid_price * vat_divisor
+                                rows_data[paid_idx]['line_total_after_discount'] = invoice_net_total * vat_divisor
                     unmatched_for_ai = []
                     resolved = {}
 
@@ -571,8 +574,8 @@ Invoice Items to Match:
                         raw_q = float(r.get('raw_qty', 1))
                         ppp = max(1, int(r.get('pieces_per_pack', 1)))
                         qty = raw_q * ppp
-                        price_no_vat = float(r.get('unit_price_no_vat', 0.0))
-                        net_tot = float(r.get('net_line_total', 0.0))
+                        price_no_vat = float(r.get('unit_price_after_discount', 0.0)) / vat_divisor
+                        net_tot = float(r.get('line_total_after_discount', 0.0)) / vat_divisor
 
                         # The line amount is authoritative for free rows: never let
                         # an OCR-copied neighboring price make a zero-value row paid.
