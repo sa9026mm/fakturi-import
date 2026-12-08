@@ -218,6 +218,10 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
 
 def apply_unit_conversion(doc_name, art_no, qty, price_no_vat):
     name_norm = normalize_text(doc_name)
+    is_tea_pack = "чай" in name_norm
+    if is_tea_pack and qty > 0:
+        return round(qty * 25.0, 4), round(price_no_vat / 25.0, 4)
+
     is_bianchi_1kg = ("бианчи" in name_norm or "bianchi" in name_norm) and any(k in name_norm for k in ["1кг", "1kg", "1000г", "1000g"])
     if is_bianchi_1kg and qty > 0 and qty < 50:
         return round(qty * 140.0, 4), round(price_no_vat / 140.0, 4)
