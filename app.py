@@ -40,7 +40,6 @@ class InvoiceData(BaseModel):
 class CandidateChoice(BaseModel):
     row_index: int
     chosen_art_no: str = Field(description="Exact Art No from nomenclature or empty string if none matches")
-    confidence: float = Field(default=0.0, description="Confidence from 0.0 to 1.0; use at least 0.85 only when product type, brand, size and flavor all match")
 
 class CandidateMatchList(BaseModel):
     matches: list[CandidateChoice]
@@ -223,112 +222,6 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
             row = bc_matches.iloc[0]
             return float(row['_art']), f"[Баркод] {row['Име на артикул']}"
     return None, None
-
-_PRODUCT_FAMILIES = [
-    ("protein_bar", ("протеинов бар", "protein bar", "протеин бар")),
-    ("flapjack", ("флап джак", "flap jack", "flapjack")),
-    ("protein_chips", ("протеинов чипс", "protein chips")),
-    ("chips", ("чипс", "chips")),
-    ("instant_noodles", ("инстантни нудъл", "инстантни нудълс", "instant noodles", "спагети")),
-    ("shake", ("протеинов шейк", "protein shake")),
-    ("wafer", ("вафла", "вафли", "wafer")),
-    ("beer", ("бира", "beer")),
-    ("wine", ("вино", "wine")),
-    ("vodka", ("водка", "vodka")),
-]
-_DISTINCTIVE_VARIANTS = (
-    "дубай", "барбекю", "морска сол", "кетчуп", "гъби", "говеждо", "пилешко",
-    "лешник", "прасков", "ягод", "вишн", "череш", "лимон", "портокал",
-    "кокос", "ванил", "кафе", "сирене", "боровин", "ябълк",
-)
-_BRAND_ALIASES = {
-    "fitspo": ("fitspo", "fit spo", "фитспо", "фит спо"),
-    "milka": ("milka", "милка"),
-    "oreo": ("oreo", "орео"),
-    "loacker": ("loacker", "лоакер"),
-    "lays": ("lays", "лейс", "lays's"),
-    "ruffles": ("ruffles", "рафълс", "рафлес"),
-    "big_lunch": ("big lunch", "биг ланч"),
-    "prestige": ("prestige", "престиж"),
-}
-
-def _match_text_features(value):
-    text = normalize_text(value)
-    text = re.sub(r"\bпротеин\.бар\b", "протеин бар", text, flags=re.I)
-    text = re.sub(r"\b(?:партида|парт|lot)\s*[:№#]?\s*[a-zа-я0-9/-]+", " ", text, flags=re.I)
-    text = re.sub(r"\b(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}\b", " ", text)
-    text = re.sub(r"\bl\d{5,}\b", " ", text, flags=re.I)
-
-    sizes = set()
-    for amount, unit in re.findall(r"(?<!\d)(\d+(?:\.\d+)?)\s*(мл|ml|л|l|гр|г|g|кг|kg)\b", text, flags=re.I):
-        value_num = float(amount)
-        unit = unit.lower()
-        if unit in {"л", "l"}:
-            sizes.add(("volume_ml", round(value_num * 1000)))
-        elif unit in {"мл", "ml"}:
-            sizes.add(("volume_ml", round(value_num)))
-        elif unit in {"кг", "kg"}:
-            sizes.add(("weight_g", round(value_num * 1000)))
-        else:
-            sizes.add(("weight_g", round(value_num)))
-
-    family = next((name for name, phrases in _PRODUCT_FAMILIES if any(p in text for p in phrases)), "")
-    variants = {v for v in _DISTINCTIVE_VARIANTS if v in text}
-    brands = {brand for brand, aliases in _BRAND_ALIASES.items() if any(alias in text for alias in aliases)}
-    tokens = set(re.findall(r"[а-яa-z]+|\d+", text))
-    tokens = {t for t in tokens if t not in {"гр", "г", "мл", "л", "бр", "брой", "x", "х"}}
-    return {"text": text, "sizes": sizes, "family": family, "variants": variants, "brands": brands, "tokens": tokens}
-
-def _compatible_product_features(query, candidate):
-    if query["family"] and candidate["family"] and query["family"] != candidate["family"]:
-        return False
-    if query["brands"] and candidate["brands"] and query["brands"].isdisjoint(candidate["brands"]):
-        return False
-    if query["sizes"] and candidate["sizes"]:
-        # A visible weight/volume is a product identity attribute, not a fuzzy hint.
-        if query["sizes"].isdisjoint(candidate["sizes"]):
-            return False
-    if query["variants"] and candidate["variants"] and query["variants"].isdisjoint(candidate["variants"]):
-        return False
-    if "дубай" in query["variants"] and "дубай" not in candidate["variants"]:
-        return False
-    return True
-
-def build_catalog_match_index(df_nomen):
-    index = []
-    by_token = {}
-    for _, row in df_nomen.iterrows():
-        name = str(row.get("Име на артикул", "")).strip()
-        art = pd.to_numeric(row.get("Арт №"), errors="coerce")
-        if not name or pd.isna(art):
-            continue
-        item = {"art_no": int(art), "name": name, "features": _match_text_features(name)}
-        item_idx = len(index)
-        index.append(item)
-        for token in item["features"]["tokens"]:
-            by_token.setdefault(token, set()).add(item_idx)
-    return {"items": index, "by_token": by_token}
-
-def find_catalog_candidates(doc_name, catalog_index, limit=8):
-    query = _match_text_features(doc_name)
-    candidates = []
-    possible_indices = set()
-    for token in query["tokens"]:
-        possible_indices.update(catalog_index["by_token"].get(token, set()))
-    for item_idx in possible_indices:
-        item = catalog_index["items"][item_idx]
-        candidate = item["features"]
-        if not _compatible_product_features(query, candidate):
-            continue
-        if not query["tokens"] or not candidate["tokens"]:
-            continue
-        overlap = len(query["tokens"] & candidate["tokens"]) / max(1, len(query["tokens"] | candidate["tokens"]))
-        sequence = SequenceMatcher(None, query["text"], candidate["text"]).ratio()
-        score = 0.55 * sequence + 0.45 * overlap
-        if score >= 0.18:
-            candidates.append({"art_no": item["art_no"], "name": item["name"], "score": round(score, 4)})
-    candidates.sort(key=lambda c: c["score"], reverse=True)
-    return candidates[:limit]
 
 def apply_unit_conversion(doc_name, art_no, qty, price_no_vat, nomenclature_name=""):
     name_norm = normalize_text(doc_name)
@@ -555,7 +448,8 @@ if st.button("Генерирай файлове за импорт", type="primar
         df_clean = df_clean.dropna(subset=['_art'])
         df_clean['_bc'] = df_clean['Баркод'].map(normalize_barcode)
         art_to_name = dict(zip(df_clean['_art'], df_clean['Име на артикул']))
-        catalog_match_index = build_catalog_match_index(df_clean)
+        full_catalog_lines = [f"{int(r['_art'])}: {str(r['Име на артикул']).strip()}" for _, r in df_clean.iterrows()]
+        full_catalog_str = "\n".join(full_catalog_lines)
 
         client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1alpha"))
         progress_bar = st.progress(0)
@@ -640,61 +534,38 @@ CRITICAL RULES:
                                 rows_data[paid_idx]['line_total_after_discount'] = invoice_net_total * vat_divisor
                     unmatched_for_ai = []
                     resolved = {}
-                    candidates_by_row = {}
 
                     for i, r in enumerate(rows_data):
                         art_no, info_str = check_rules_and_barcode(r.get('doc_name', ''), r.get('barcode', ''), df_clean, custom_rules)
                         if art_no is not None:
                             resolved[i] = (art_no, info_str)
                         else:
-                            product_candidates = find_catalog_candidates(r.get('doc_name', ''), catalog_match_index)
-                            if not product_candidates:
-                                continue
-                            exact_matches = [c for c in product_candidates if c["score"] >= 0.999]
-                            if len(exact_matches) == 1:
-                                exact = exact_matches[0]
-                                resolved[i] = (float(exact["art_no"]), f"[Точно съвпадение] {exact['name']}")
-                                continue
-                            candidates_by_row[i] = product_candidates
-                            unmatched_for_ai.append({
-                                "row_index": i,
-                                "invoice_name": str(r.get('doc_name', '')),
-                                "candidates": [
-                                    {"art_no": c["art_no"], "name": c["name"]}
-                                    for c in product_candidates
-                                ],
-                            })
+                            cleaned_nm = clean_invoice_item_name(r.get('doc_name', ''))
+                            unmatched_for_ai.append(f"Row {i}: raw='{r.get('doc_name', '')}' | clean='{cleaned_nm}'")
 
                     if unmatched_for_ai:
                         rules_hint = f"\nUser custom rules:\n{custom_rules}\n" if custom_rules.strip() else ""
-                        match_prompt = f"""You match invoice product names to a store catalogue. For each invoice row, choose only one Art No from that row's supplied candidates.
-Rules:
-- Do not choose an item with a different product type, brand, weight/volume, or flavor.
-- Similar brand names are not enough: a protein bar is not a flapjack; a 50 g item is not a 90 g item.
-- If none of the candidates is the same product, return an empty chosen_art_no and confidence 0.
-- Return confidence from 0 to 1; use 0.85 or higher only when type, brand, size and flavor agree.
+                        match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the full store nomenclature below.
+MATCHING RULES:
+1) Transliterate Cyrillic/Latin brand names accurately: ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
+2) Match EXACT volume/weight first (e.g. 0.5л = 500мл, NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy).
+3) Match exact flavor/type: NEVER match plain vodka ('ВОДКА ФЛИРТ 0.5л') to flavored vodka ('зелена ябълка'). NEVER match savory biscuits/crackers ('ЧИЗИ СОЛЕНИ БИСКВИТИ') to chocolate! NEVER match food/drinks to magazines, newspapers, cigarettes, or detergents.
+4) If no reasonable match exists in the nomenclature, return empty string "".
 {rules_hint}
-Rows with their prefiltered compatible catalogue candidates (JSON):
-{json.dumps(unmatched_for_ai, ensure_ascii=False)}"""
+Full Store Nomenclature (Art No: Name):
+{full_catalog_str}
+
+Invoice Items to Match:
+""" + "\n".join(unmatched_for_ai)
                         try:
                             m_resp, _ = generate_with_fallback(client, [match_prompt], CandidateMatchList)
                             m_data = response_to_dict(m_resp)
                             for m in m_data.get('matches', []):
-                                try:
-                                    r_idx = int(m.get('row_index'))
-                                    art_f = float(str(m.get('chosen_art_no', '')).strip())
-                                    confidence = float(m.get('confidence', 0) or 0)
-                                except (TypeError, ValueError):
-                                    continue
-                                allowed = candidates_by_row.get(r_idx, [])
-                                selected = next((c for c in allowed if int(c["art_no"]) == int(art_f)), None)
-                                if selected is None or confidence < 0.85 or selected["score"] < 0.30:
-                                    continue
-                                source_features = _match_text_features(rows_data[r_idx].get('doc_name', ''))
-                                selected_features = _match_text_features(selected["name"])
-                                if not _compatible_product_features(source_features, selected_features):
-                                    continue
-                                resolved[r_idx] = (float(selected["art_no"]), f"[AI, потвърдено] {selected['name']}")
+                                r_idx = m.get('row_index')
+                                c_art = str(m.get('chosen_art_no', '')).strip()
+                                if c_art.isdigit() and float(c_art) in art_to_name:
+                                    art_f = float(c_art)
+                                    resolved[r_idx] = (art_f, f"[AI] {art_to_name[art_f]}")
                         except Exception:
                             pass
 
