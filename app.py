@@ -204,6 +204,31 @@ def detect_bulk_pack_multiplier(doc_name, qty, price_no_vat):
         if 2 <= mult <= 100 and (price_no_vat == 0 or price_no_vat / mult >= 0.05):
             return mult
 
+    # 4. "1X25" или "1Х25" (напр. "1X25 COSTA КАРТОНЕНА ЧАША 200МЛ")
+    m_1x = re.search(r'\b1\s*[xх]\s*(\d+)\b', s, flags=re.IGNORECASE)
+    if m_1x:
+        mult = int(m_1x.group(1))
+        if 2 <= mult <= 200 and (price_no_vat == 0 or price_no_vat / mult >= 0.02):
+            return mult
+
+    # 5. "4X10" / "40Х0.5ГР" при капсули/пакети в кутия (напр. "40Х0.5ГР КАПС КОСТА")
+    m_caps = re.search(r'\b(\d+)\s*[xх]\s*0\.\d+\s*гр', s, flags=re.IGNORECASE)
+    if m_caps:
+        mult = int(m_caps.group(1))
+        if 2 <= mult <= 100 and (price_no_vat == 0 or price_no_vat / mult >= 0.15):
+            return mult
+
+    # 6. Общи стекове "X24", "X12", "X6", "/Х 20/" — само когато цената очевидно е за ЦЕЛИЯ стек (след деление остава >= 0.30 EUR за бройка)
+    is_spirit_or_wine = bool(re.search(r'\b(водка|уиски|джин|ракия|мастика|ром|бренди|коняк|вино|шато|сайкъл|ликьор)\b', s, flags=re.IGNORECASE))
+    if not is_spirit_or_wine:
+        m_x = re.search(r'(?:^|\s|/|\()[xх]\s*(\d+)(?:\s|$|/|\)|\b)', s, flags=re.IGNORECASE)
+        if m_x:
+            mult = int(m_x.group(1))
+            if 4 <= mult <= 48 and price_no_vat > 0:
+                unit_p = price_no_vat / mult
+                if 0.30 <= unit_p <= 2.50:
+                    return mult
+
     return 1
 
 def apply_unit_conversion(doc_name, art_no, qty, price_no_vat):
@@ -437,8 +462,8 @@ CRITICAL RULES:
 3) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or blank price/total, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
    - If there is a partial trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
-4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
-   - Set pieces_per_pack = 1 by default and read raw_qty and unit_price_no_vat literally as printed on the invoice line (our code handles box/multipack conversion automatically). Only set pieces_per_pack > 1 if raw_qty * pieces_per_pack * unit_price_no_vat equals net_line_total.
+4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/', 'X24', 'X6'):
+   - Set pieces_per_pack = 1 by default and read raw_qty and unit_price_no_vat literally as printed on the invoice line (our code handles pack/box/multipack conversion automatically). Only set pieces_per_pack > 1 if raw_qty * pieces_per_pack * unit_price_no_vat equals net_line_total.
 5) All prices are WITHOUT VAT, so NEVER divide by 1.20. Also extract invoice_net_total (Данъчна основа без ДДС) from the summary block at the bottom.
 6) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
