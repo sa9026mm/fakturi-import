@@ -183,39 +183,44 @@ def detect_bulk_pack_multiplier(doc_name, qty, price_no_vat):
     if qty <= 0 or qty > 25:
         return 1
 
-    # 1. МУЛТИПАК N (напр. "МУЛТИПАК 4 КА 0.5 Л. КЕН /Х1/")
+    # 0. Капсули Коста ("4000.5ГР КАПС КОСТА..." / "КАПС КОСТА") -> 48 бр. х 8.5 гр.
+    if re.search(r'капс.*коста|коста.*капс', s, flags=re.IGNORECASE):
+        if price_no_vat == 0 or price_no_vat >= 8.0:
+            return 48
+
+    # 1. Общ шаблон "48бр.х8,5гр." или "48 бр. x 8.5 гр."
+    m_br_x = re.search(r'\b(\d+)\s*бр\.?\s*[xх]\s*\d+(?:[.,]\d+)?\s*гр', s, flags=re.IGNORECASE)
+    if m_br_x:
+        mult = int(m_br_x.group(1))
+        if 2 <= mult <= 200 and (price_no_vat == 0 or price_no_vat / mult >= 0.05):
+            return mult
+
+    # 2. МУЛТИПАК N (напр. "МУЛТИПАК 4 КА 0.5 Л. КЕН /Х1/")
     m_multi = re.search(r'мултипак\s*(\d+)', s, flags=re.IGNORECASE)
     if m_multi:
         mult = int(m_multi.group(1))
         if 2 <= mult <= 50 and (price_no_vat == 0 or price_no_vat / mult >= 0.25):
             return mult
 
-    # 2. "/ 25 БР. КУТИЯ", "Х 16 БР. КУТИЯ", "/ 20 БР. чувал", "24 БР. КАШОН", "ДИСПЛЕЙ"
+    # 3. "/ 25 БР. КУТИЯ", "Х 16 БР. КУТИЯ", "/ 20 БР. чувал", "24 БР. КАШОН", "ДИСПЛЕЙ"
     m_box = re.search(r'(?:/|x|х|\(|\b)\s*(\d+)\s*бр\.?\s*(?:в\s*)?(?:кутия|чувал|кашон|дисплей|пакет|стек)', s, flags=re.IGNORECASE)
     if m_box:
         mult = int(m_box.group(1))
         if 2 <= mult <= 200 and (price_no_vat == 0 or price_no_vat / mult >= 0.03):
             return mult
 
-    # 3. "х 4 кутии в стек", "/х3/ стек", "х 6 кутии"
+    # 4. "х 4 кутии в стек", "/х3/ стек", "х 6 кутии"
     m_subpacks = re.search(r'(?:/|x|х)\s*(\d+)\s*/?\s*(?:кутии|пакета|пакети|бройки)?\s*(?:в\s*)?(?:стек|кашон|чувал|кутия)', s, flags=re.IGNORECASE)
     if m_subpacks:
         mult = int(m_subpacks.group(1))
         if 2 <= mult <= 100 and (price_no_vat == 0 or price_no_vat / mult >= 0.05):
             return mult
 
-    # 4. "1X25" или "1Х25" (напр. "1X25 COSTA КАРТОНЕНА ЧАША 200МЛ")
+    # 5. "1X25" или "1Х25" (напр. "1X25 COSTA КАРТОНЕНА ЧАША 200МЛ")
     m_1x = re.search(r'\b1\s*[xх]\s*(\d+)\b', s, flags=re.IGNORECASE)
     if m_1x:
         mult = int(m_1x.group(1))
         if 2 <= mult <= 200 and (price_no_vat == 0 or price_no_vat / mult >= 0.02):
-            return mult
-
-    # 5. "4X10" / "40Х0.5ГР" при капсули/пакети в кутия (напр. "40Х0.5ГР КАПС КОСТА")
-    m_caps = re.search(r'\b(\d+)\s*[xх]\s*0\.\d+\s*гр', s, flags=re.IGNORECASE)
-    if m_caps:
-        mult = int(m_caps.group(1))
-        if 2 <= mult <= 100 and (price_no_vat == 0 or price_no_vat / mult >= 0.15):
             return mult
 
     # 6. Общи стекове "X24", "X12", "X6", "/Х 20/" — само когато цената очевидно е за ЦЕЛИЯ стек (след деление остава >= 0.30 EUR за бройка)
@@ -488,7 +493,8 @@ MATCHING RULES:
 1) Transliterate Cyrillic/Latin brand names accurately: ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
 2) Match EXACT volume/weight first (e.g. 0.5л = 500мл, NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy).
 3) Match exact flavor/type: NEVER match plain vodka ('ВОДКА ФЛИРТ 0.5л') to flavored vodka ('зелена ябълка'). NEVER match savory biscuits/crackers ('ЧИЗИ СОЛЕНИ БИСКВИТИ') to chocolate! NEVER match food/drinks to magazines, newspapers, cigarettes, or detergents.
-4) If no reasonable match exists in the nomenclature, return empty string "".
+4) For disposable cups/napkins/consumables (e.g. 'КАРТОНЕНА ЧАША'), match to consumables ('Други консумативи' / 'Чаши') if no exact brand cup exists.
+5) If no reasonable match exists in the nomenclature, return empty string "".
 {rules_hint}
 Full Store Nomenclature (Art No: Name):
 {full_catalog_str}
@@ -496,7 +502,7 @@ Full Store Nomenclature (Art No: Name):
 Invoice Items to Match:
 """ + "\n".join(unmatched_for_ai)
                         try:
-                            m_resp, _ = generate_with_fallback(client, [match_prompt], CandidateMatchList, preferred_model="gemini-3.1-flash-lite-preview")
+                            m_resp, _ = generate_with_fallback(client, [match_prompt], CandidateMatchList, preferred_model=selected_ocr_model)
                             m_data = json.loads(m_resp.text)
                             for m in m_data.get('matches', []):
                                 r_idx = m.get('row_index')
