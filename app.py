@@ -208,6 +208,28 @@ def local_fallback_match(doc_name, df_clean):
             best_art = float(r['_art'])
     return best_art
 
+def filter_catalog_candidates(rows_data, df_clean, max_per_row=25):
+    candidate_ids = set()
+    for r in rows_data:
+        name_norm = normalize_text(r.get('doc_name', ''))
+        tokens = [t for t in name_norm.split() if len(t) >= 2]
+        vol_tokens = [t for t in tokens if re.match(r'^\d+(?:\.\d+)?(?:мл|л|гр|кг)$', t)]
+        word_tokens = [t for t in tokens if t not in vol_tokens and len(t) >= 3]
+        scored = []
+        for _, cat_r in df_clean.iterrows():
+            cn = cat_r['_norm']
+            w_hits = sum(1 for wt in word_tokens if wt in cn)
+            v_hits = sum(1 for vt in vol_tokens if vt in cn)
+            if w_hits > 0 or (v_hits > 0 and any(k in cn for k in ["безалкохолн", "бира", "вино", "водка", "чай", "кафе", "чаша", "консуматив"])):
+                score = w_hits * 3 + v_hits * 2
+                scored.append((score, int(cat_r['_art'])))
+        scored.sort(key=lambda x: -x[0])
+        for _, art_id in scored[:max_per_row]:
+            candidate_ids.add(art_id)
+    if not candidate_ids:
+        return df_clean
+    return df_clean[df_clean['_art'].astype(int).isin(candidate_ids)]
+
 def extract_pack_count_from_name(doc_name):
     s = str(doc_name or "").upper()
     if "4000.5ГР" in s and ("КОСТА" in s or "COSTA" in s):
@@ -482,8 +504,6 @@ if st.button("Генерирай файлове за импорт", type="primar
         df_clean['_bc'] = df_clean['Баркод'].fillna('').astype(str).str.replace(r'\D', '', regex=True)
         df_clean['_norm'] = df_clean['Име на артикул'].apply(normalize_text)
         art_to_name = dict(zip(df_clean['_art'], df_clean['Име на артикул']))
-        full_catalog_lines = [f"{int(r['_art'])}: {str(r['Име на артикул']).strip()}" for _, r in df_clean.iterrows()]
-        full_catalog_str = "\n".join(full_catalog_lines)
 
         client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1alpha"))
         progress_bar = st.progress(0)
@@ -522,17 +542,19 @@ CRITICAL RULES:
                             unmatched_for_ai.append(f"Row {i}: raw='{r.get('doc_name', '')}' | clean='{cleaned_nm}'")
 
                     if unmatched_for_ai:
+                        filtered_df = filter_catalog_candidates(rows_data, df_clean, max_per_row=25)
+                        filtered_catalog_str = "\n".join([f"{int(r['_art'])}: {str(r['Име на артикул']).strip()}" for _, r in filtered_df.iterrows()])
                         rules_hint = f"\nUser custom rules:\n{custom_rules}\n" if custom_rules.strip() else ""
-                        match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the full store nomenclature below.
+                        match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the filtered store nomenclature below.
 STRICT MATCHING RULES:
-1) NEVER match across completely different product categories or brands! For example, NEVER match a soft drink (Fanta, Coca-Cola, Sprite, Schweppes) to tobacco/HEETS/TEREA, and NEVER match one brand to another brand.
+1) NEVER match across completely different product categories or brands! If the exact brand/product is NOT in the filtered list below, return empty string "" (NEVER pick tobacco/TEREA/HEETS for a soft drink or vice versa!).
 2) Transliterate Cyrillic/Latin brand names accurately: ФАНТА/FANTA -> Фанта, СПРАЙТ/SPRITE -> Спрайт, КОКА КОЛА/COCA COLA -> Кока Кола, ШВЕПС/SCHWEPPES -> Швепс, ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/ФЮЗ ТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
 3) Match EXACT volume/weight first (e.g. 0.5л = 500мл, 1.25 = 1.25л, 1.5 = 1.5л, 2.0 = 2л; NEVER match 0.5л to 200мл or 1.5л to 500мл).
 4) Match exact flavor/type when available in nomenclature; if a sub-variant (like Silver) has no separate entry in the nomenclature, match the base product of the same brand and size. Disposable cups/consumables ('КАРТОНЕНА ЧАША', 'ЧАШИ') match the cups/consumables category in nomenclature.
-5) If no reasonable match exists in the nomenclature, return empty string "".
+5) If no reasonable match exists in the list below, return empty string "".
 {rules_hint}
-Full Store Nomenclature (Art No: Name):
-{full_catalog_str}
+Filtered Store Nomenclature (Art No: Name):
+{filtered_catalog_str}
 
 Invoice Items to Match:
 """ + "\n".join(unmatched_for_ai)
@@ -544,9 +566,11 @@ Invoice Items to Match:
                                 c_art = str(m.get('chosen_art_no', '')).strip()
                                 if c_art.isdigit() and float(c_art) in art_to_name:
                                     art_f = float(c_art)
-                                    # Sanity check: reject hallucinated cross-category matches (e.g. Fanta -> Terea)
                                     raw_norm = normalize_text(rows_data[r_idx].get('doc_name', '')) if 0 <= r_idx < len(rows_data) else ""
                                     cand_norm = normalize_text(art_to_name[art_f])
+                                    if "terea" in cand_norm or "heets" in cand_norm or "цигар" in cand_norm or "тютюн" in cand_norm:
+                                        if not any(t in raw_norm for t in ["terea", "heets", "цигар", "тютюн", "iqos"]):
+                                            continue
                                     raw_words = [w for w in raw_norm.split() if len(w) >= 3 and not w[0].isdigit()]
                                     cand_words = [w for w in cand_norm.split() if len(w) >= 3 and not w[0].isdigit()]
                                     if raw_words and cand_words and not any(w in cand_norm for w in raw_words):
