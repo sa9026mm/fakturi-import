@@ -23,15 +23,14 @@ class InvoiceRow(BaseModel):
     barcode: str = Field(default="", description="Barcode/EAN if printed on invoice, otherwise empty")
     raw_qty: float = Field(description="Quantity printed in the Quantity (К-во / Брой) column on the invoice")
     pieces_per_pack: int = Field(default=1, description="Pieces per pack ONLY if the invoice bills by pack/box AND the unit price printed on the invoice is for the ENTIRE pack/box (e.g. 1 pack of 12 bottles priced at 14.40). If the quantity is already in individual pieces or unit price is for 1 single piece, return 1.")
-    unit_price_no_vat: float = Field(description="Final net unit price WITHOUT VAT for 1 single piece after all discounts. If line has 100% discount or net line total is 0.00 or price cells are blank, return 0.0. If table columns explicitly state 'с ДДС' (prices include VAT), divide the final price with VAT by 1.20.")
+    unit_price_no_vat: float = Field(description="Final net unit price WITHOUT VAT for 1 single piece after all discounts. If line has 100% discount or net line total is 0.00 or price cells are blank, return 0.0. All prices in these invoices are WITHOUT VAT, so NEVER divide by 1.20 unless table headers explicitly state 'с ДДС'.")
     net_line_total: float = Field(default=0.0, description="Final net line total WITHOUT VAT printed in the Total/Amount (Стойност / Сума) column after all discounts (0.0 if bonus/free or blank)")
 
 class InvoiceData(BaseModel):
     supplier_eik: str = Field(default="", description="9-digit EIK / Bulstat of the supplier (ЕИК на доставчика), NOT the buyer СТЕО 17 (205840843)")
     doc_number: str = Field(description="Invoice or delivery note number")
     supplier_name: str = Field(default="", description="Supplier / issuer company name from the invoice (Доставчик / Изпълнител), NEVER the buyer СТЕО 17")
-    currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN' based on totals / words at bottom of invoice")
-    prices_include_vat: bool = Field(default=False, description="True ONLY if the table column headers explicitly state that item prices/totals include VAT (e.g. 'Единична с ДДС', 'Стойност с ДДС'). Otherwise False.")
+    currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN'")
     invoice_net_subtotal: float = Field(default=0.0, description="Printed 'Данъчна основа' (net total without VAT) at the bottom of the invoice, if visible, otherwise 0.0")
     invoice_global_discount: float = Field(default=0.0, description="Printed global invoice-level discount ('Сума на отстъпка') at the bottom summary, if any, otherwise 0.0")
     rows: list[InvoiceRow]
@@ -87,7 +86,7 @@ def save_rules_to_github(new_rules_text):
     except Exception as e:
         return False, f"Грешка при запис в GitHub: {e}"
 
-def prepare_file(uploaded_file, max_size=1800):
+def prepare_file(uploaded_file, max_size=1400):
     if uploaded_file.name.lower().endswith(".pdf"):
         return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
     image = Image.open(uploaded_file)
@@ -96,7 +95,7 @@ def prepare_file(uploaded_file, max_size=1800):
     if max(image.size) > max_size:
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=88)
+    image.save(buf, format="JPEG", quality=85)
     buf.seek(0)
     return Image.open(buf)
 
@@ -180,6 +179,34 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
             row = bc_matches.iloc[0]
             return float(row['_art']), f"[Баркод] {row['Име на артикул']}"
     return None, None
+
+def local_fallback_match(doc_name, df_clean):
+    name_norm = normalize_text(doc_name)
+    tokens = [t for t in name_norm.split() if len(t) >= 2]
+    if not tokens:
+        return None
+    vol_tokens = [t for t in tokens if re.match(r'^\d+(?:\.\d+)?(?:мл|л|гр|кг)$', t)]
+    brand_tokens = [t for t in tokens if t not in vol_tokens]
+    if not brand_tokens:
+        return None
+
+    best_art = None
+    best_score = 0.0
+    for _, r in df_clean.iterrows():
+        cand_norm = r['_norm']
+        if vol_tokens:
+            if not any(vt in cand_norm for vt in vol_tokens):
+                continue
+        matched_brands = sum(1 for bt in brand_tokens if bt in cand_norm)
+        if matched_brands == 0:
+            continue
+        score = matched_brands / len(brand_tokens)
+        if vol_tokens and any(vt in cand_norm for vt in vol_tokens):
+            score += 0.35
+        if score > best_score and score >= 0.75:
+            best_score = score
+            best_art = float(r['_art'])
+    return best_art
 
 def extract_pack_count_from_name(doc_name):
     s = str(doc_name or "").upper()
@@ -305,48 +332,17 @@ def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
             best_id = s.get("ContragentID")
     return best_id
 
-def discover_available_models(api_key):
-    preferred = [
+def generate_with_fallback(client, contents_list, schema, primary_model=None):
+    models_to_try = [
         "gemini-3.1-pro-preview",
         "gemini-3.1-flash-lite-preview",
-        "gemini-3.5-flash-lite",
         "gemini-3-flash-preview",
     ]
-    try:
-        c = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1alpha"))
-        found = []
-        for m in c.models.list():
-            m_name = str(getattr(m, "name", "")).replace("models/", "")
-            methods = getattr(m, "supported_generation_methods", []) or []
-            if "generateContent" in methods and "gemini" in m_name and "embedding" not in m_name and "imagen" not in m_name:
-                if "2.5" not in m_name and "2.0" not in m_name and "1.5" not in m_name:
-                    found.append(m_name)
-        if found:
-            ordered = [p for p in preferred if p in found]
-            for f in found:
-                if f not in ordered:
-                    ordered.append(f)
-            if ordered:
-                return ordered
-    except Exception:
-        pass
-    return preferred
+    if primary_model and primary_model in models_to_try:
+        models_to_try.remove(primary_model)
+        models_to_try.insert(0, primary_model)
 
-def generate_with_fallback(client, contents_list, schema_cls, primary_model=None):
-    base_models = [
-        "gemini-3.1-pro-preview",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-3.5-flash-lite",
-        "gemini-3-flash-preview",
-    ]
-    models_to_try = []
-    if primary_model and "2.5" not in primary_model:
-        models_to_try.append(primary_model)
-    for m in base_models:
-        if m not in models_to_try:
-            models_to_try.append(m)
-
-    errors_log = []
+    last_error = None
     for model_name in models_to_try:
         for attempt in range(3):
             try:
@@ -355,21 +351,20 @@ def generate_with_fallback(client, contents_list, schema_cls, primary_model=None
                     contents=contents_list,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        response_schema=schema_cls,
+                        response_schema=schema,
                         temperature=0.05,
                     ),
                 )
-                data = json.loads(response.text)
-                return data, model_name
+                return response, model_name
             except Exception as e:
+                last_error = e
                 err_str = str(e)
-                errors_log.append(f"{model_name} (опит {attempt+1}): {err_str}")
-                if any(k in err_str.lower() for k in ["503", "504", "429", "overloaded", "demand", "deadline", "timeout", "unavailable"]):
+                if any(k in err_str.lower() for k in ["503", "504", "429", "overloaded", "demand", "deadline", "timeout"]):
                     time.sleep(2 + attempt * 2)
                     continue
                 else:
                     break
-    raise RuntimeError(" | ".join(errors_log))
+    raise last_error
 
 if "pending_rule" in st.session_state:
     new_r = st.session_state.pop("pending_rule")
@@ -383,16 +378,11 @@ with st.sidebar:
     st.header("Настройки")
     secret_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
     api_key = st.text_input("Google Gemini API Key", value=secret_key, type="password")
-
-    model_options = ["gemini-3.1-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-3.5-flash-lite", "gemini-3-flash-preview"]
-    if api_key and "discovered_models" not in st.session_state:
-        st.session_state["discovered_models"] = discover_available_models(api_key)
-    if "discovered_models" in st.session_state and st.session_state["discovered_models"]:
-        cleaned_disc = [m for m in st.session_state["discovered_models"] if "2.5" not in m]
-        if cleaned_disc:
-            model_options = cleaned_disc
-    selected_ocr_model = st.selectbox("AI модел за четене на фактури", options=model_options, index=0)
-
+    selected_ocr_model = st.selectbox(
+        "AI модел за четене на фактури",
+        options=["gemini-3.1-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview"],
+        index=0
+    )
     st.subheader("1. Номенклатура")
     nomen_file = st.file_uploader("Качете актуална номенклатура (CSV, XLS или XLSX)", type=["csv", "xls", "xlsx"])
     df_nomen = None
@@ -490,6 +480,7 @@ if st.button("Генерирай файлове за импорт", type="primar
         df_clean['_art'] = pd.to_numeric(df_clean['Арт №'], errors='coerce')
         df_clean = df_clean.dropna(subset=['_art'])
         df_clean['_bc'] = df_clean['Баркод'].fillna('').astype(str).str.replace(r'\D', '', regex=True)
+        df_clean['_norm'] = df_clean['Име на артикул'].apply(normalize_text)
         art_to_name = dict(zip(df_clean['_art'], df_clean['Име на артикул']))
         full_catalog_lines = [f"{int(r['_art'])}: {str(r['Име на артикул']).strip()}" for _, r in df_clean.iterrows()]
         full_catalog_str = "\n".join(full_catalog_lines)
@@ -509,16 +500,15 @@ CRITICAL RULES:
 2) ROW ALIGNMENT & MATH CHECK: Carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
 3) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value, set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
-   - If there is a row-level trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
+   - If there is a partial trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
 4) PACKS / BOXES:
    - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box. Otherwise set pieces_per_pack = 1.
-5) VAT HANDLING:
-   - Most Bulgarian wholesale invoices list prices WITHOUT VAT (set prices_include_vat = false and do NOT divide by 1.20).
-   - However, if the table column headers explicitly say 'с ДДС' (e.g. 'Единична с ДДС', 'Кр. цена с ДДС', 'Стойност с ДДС'), set prices_include_vat = true and divide the final price with VAT by 1.20 so unit_price_no_vat and net_line_total are WITHOUT VAT.
+5) All prices are WITHOUT VAT, so NEVER divide by 1.20 unless table column headers explicitly state 'с ДДС'.
 6) CURRENCY & TOTALS: Check the bottom totals / words ('Словом: ... евро' vs 'лева') to set currency ('EUR' or 'BGN'), invoice_net_subtotal ('Данъчна основа'), and invoice_global_discount ('Сума на отстъпка' at bottom if present).
 7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
-                    data, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData, primary_model=selected_ocr_model)
+                    response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData, primary_model=selected_ocr_model)
+                    data = json.loads(response.text)
                     rows_data = data.get('rows', [])
                     unmatched_for_ai = []
                     resolved = {}
@@ -534,11 +524,12 @@ CRITICAL RULES:
                     if unmatched_for_ai:
                         rules_hint = f"\nUser custom rules:\n{custom_rules}\n" if custom_rules.strip() else ""
                         match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the full store nomenclature below.
-MATCHING RULES:
-1) Transliterate Cyrillic/Latin brand names accurately: ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/ФЮЗ ТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
-2) Match EXACT volume/weight first (e.g. 0.5л = 500мл, 1.25 = 1.25л, 1.5 = 1.5л, 2.0 = 2л; NEVER match 0.5л to 200мл or 1.5л to 500мл).
-3) Match exact flavor/type when available in nomenclature; if a sub-variant (like Silver) has no separate entry in the nomenclature, match the base product of the same brand and size. Disposable cups/consumables ('КАРТОНЕНА ЧАША', 'ЧАШИ') match the cups/consumables category in nomenclature.
-4) If no reasonable match exists in the nomenclature, return empty string "".
+STRICT MATCHING RULES:
+1) NEVER match across completely different product categories or brands! For example, NEVER match a soft drink (Fanta, Coca-Cola, Sprite, Schweppes) to tobacco/HEETS/TEREA, and NEVER match one brand to another brand.
+2) Transliterate Cyrillic/Latin brand names accurately: ФАНТА/FANTA -> Фанта, СПРАЙТ/SPRITE -> Спрайт, КОКА КОЛА/COCA COLA -> Кока Кола, ШВЕПС/SCHWEPPES -> Швепс, ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/ФЮЗ ТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
+3) Match EXACT volume/weight first (e.g. 0.5л = 500мл, 1.25 = 1.25л, 1.5 = 1.5л, 2.0 = 2л; NEVER match 0.5л to 200мл or 1.5л to 500мл).
+4) Match exact flavor/type when available in nomenclature; if a sub-variant (like Silver) has no separate entry in the nomenclature, match the base product of the same brand and size. Disposable cups/consumables ('КАРТОНЕНА ЧАША', 'ЧАШИ') match the cups/consumables category in nomenclature.
+5) If no reasonable match exists in the nomenclature, return empty string "".
 {rules_hint}
 Full Store Nomenclature (Art No: Name):
 {full_catalog_str}
@@ -546,15 +537,32 @@ Full Store Nomenclature (Art No: Name):
 Invoice Items to Match:
 """ + "\n".join(unmatched_for_ai)
                         try:
-                            m_data, _ = generate_with_fallback(client, [match_prompt], CandidateMatchList, primary_model=selected_ocr_model)
+                            m_resp, _ = generate_with_fallback(client, [match_prompt], CandidateMatchList, primary_model=selected_ocr_model)
+                            m_data = json.loads(m_resp.text)
                             for m in m_data.get('matches', []):
                                 r_idx = m.get('row_index')
                                 c_art = str(m.get('chosen_art_no', '')).strip()
                                 if c_art.isdigit() and float(c_art) in art_to_name:
                                     art_f = float(c_art)
+                                    # Sanity check: reject hallucinated cross-category matches (e.g. Fanta -> Terea)
+                                    raw_norm = normalize_text(rows_data[r_idx].get('doc_name', '')) if 0 <= r_idx < len(rows_data) else ""
+                                    cand_norm = normalize_text(art_to_name[art_f])
+                                    raw_words = [w for w in raw_norm.split() if len(w) >= 3 and not w[0].isdigit()]
+                                    cand_words = [w for w in cand_norm.split() if len(w) >= 3 and not w[0].isdigit()]
+                                    if raw_words and cand_words and not any(w in cand_norm for w in raw_words):
+                                        fb_art = local_fallback_match(rows_data[r_idx].get('doc_name', ''), df_clean)
+                                        if fb_art is not None:
+                                            resolved[r_idx] = (fb_art, f"[Локално] {art_to_name[fb_art]}")
+                                        continue
                                     resolved[r_idx] = (art_f, f"[AI] {art_to_name[art_f]}")
                         except Exception:
                             pass
+
+                    for i, r in enumerate(rows_data):
+                        if i not in resolved:
+                            fb_art = local_fallback_match(r.get('doc_name', ''), df_clean)
+                            if fb_art is not None:
+                                resolved[i] = (fb_art, f"[Локално] {art_to_name[fb_art]}")
 
                     invoice_bills_packs = False
                     for r in rows_data:
