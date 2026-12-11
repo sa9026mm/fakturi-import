@@ -87,7 +87,7 @@ def save_rules_to_github(new_rules_text):
     except Exception as e:
         return False, f"Грешка при запис в GitHub: {e}"
 
-def prepare_file(uploaded_file, max_size=2200):
+def prepare_file(uploaded_file, max_size=1800):
     if uploaded_file.name.lower().endswith(".pdf"):
         return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
     image = Image.open(uploaded_file)
@@ -96,22 +96,9 @@ def prepare_file(uploaded_file, max_size=2200):
     if max(image.size) > max_size:
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=90)
+    image.save(buf, format="JPEG", quality=88)
     buf.seek(0)
     return Image.open(buf)
-
-def extract_json_block(raw_text):
-    text = str(raw_text or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\s*```$', '', text)
-    try:
-        return json.loads(text)
-    except Exception:
-        m = re.search(r'\{[\s\S]*\}', text)
-        if m:
-            return json.loads(m.group(0))
-        raise
 
 def clean_invoice_item_name(s):
     s = str(s).strip()
@@ -322,21 +309,22 @@ def discover_available_models(api_key):
     preferred = [
         "gemini-3.1-pro-preview",
         "gemini-3.1-flash-lite-preview",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
     ]
     try:
-        c = genai.Client(api_key=api_key)
+        c = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1alpha"))
         found = []
         for m in c.models.list():
             m_name = str(getattr(m, "name", "")).replace("models/", "")
             methods = getattr(m, "supported_generation_methods", []) or []
             if "generateContent" in methods and "gemini" in m_name and "embedding" not in m_name and "imagen" not in m_name:
-                found.append(m_name)
+                if "2.5" not in m_name and "2.0" not in m_name and "1.5" not in m_name:
+                    found.append(m_name)
         if found:
             ordered = [p for p in preferred if p in found]
             for f in found:
-                if f not in ordered and any(k in f for k in ["3.1-pro", "3-pro", "3.1-flash", "2.5-flash-lite", "2.0-flash"]):
+                if f not in ordered:
                     ordered.append(f)
             if ordered:
                 return ordered
@@ -348,47 +336,40 @@ def generate_with_fallback(client, contents_list, schema_cls, primary_model=None
     base_models = [
         "gemini-3.1-pro-preview",
         "gemini-3.1-flash-lite-preview",
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
     ]
     models_to_try = []
-    if primary_model:
+    if primary_model and "2.5" not in primary_model:
         models_to_try.append(primary_model)
     for m in base_models:
         if m not in models_to_try:
             models_to_try.append(m)
 
-    schema_json = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
-    schema_instruction = f"\n\nOUTPUT FORMAT: Return ONLY a valid JSON object matching this exact JSON Schema (no markdown fences, no commentary):\n{schema_json}"
-
-    aug_contents = list(contents_list)
-    if aug_contents and isinstance(aug_contents[-1], str):
-        aug_contents[-1] = aug_contents[-1] + schema_instruction
-    else:
-        aug_contents.append(schema_instruction)
-
-    last_error = None
+    errors_log = []
     for model_name in models_to_try:
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=aug_contents,
+                    contents=contents_list,
                     config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=schema_cls,
                         temperature=0.05,
                     ),
                 )
-                parsed = extract_json_block(response.text)
-                validated = schema_cls.model_validate(parsed)
-                return validated.model_dump(), model_name
+                data = json.loads(response.text)
+                return data, model_name
             except Exception as e:
-                last_error = e
-                err_str = str(e).lower()
-                if any(k in err_str for k in ["503", "504", "429", "overloaded", "demand", "deadline", "timeout"]):
-                    time.sleep(2)
+                err_str = str(e)
+                errors_log.append(f"{model_name} (опит {attempt+1}): {err_str}")
+                if any(k in err_str.lower() for k in ["503", "504", "429", "overloaded", "demand", "deadline", "timeout", "unavailable"]):
+                    time.sleep(2 + attempt * 2)
                     continue
                 else:
                     break
-    raise RuntimeError(f"Всички AI модели върнаха грешка. Последна грешка: {last_error}")
+    raise RuntimeError(" | ".join(errors_log))
 
 if "pending_rule" in st.session_state:
     new_r = st.session_state.pop("pending_rule")
@@ -403,11 +384,13 @@ with st.sidebar:
     secret_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
     api_key = st.text_input("Google Gemini API Key", value=secret_key, type="password")
 
-    model_options = ["gemini-3.1-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite"]
+    model_options = ["gemini-3.1-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-3.5-flash-lite", "gemini-3-flash-preview"]
     if api_key and "discovered_models" not in st.session_state:
         st.session_state["discovered_models"] = discover_available_models(api_key)
     if "discovered_models" in st.session_state and st.session_state["discovered_models"]:
-        model_options = st.session_state["discovered_models"]
+        cleaned_disc = [m for m in st.session_state["discovered_models"] if "2.5" not in m]
+        if cleaned_disc:
+            model_options = cleaned_disc
     selected_ocr_model = st.selectbox("AI модел за четене на фактури", options=model_options, index=0)
 
     st.subheader("1. Номенклатура")
@@ -511,7 +494,7 @@ if st.button("Генерирай файлове за импорт", type="primar
         full_catalog_lines = [f"{int(r['_art'])}: {str(r['Име на артикул']).strip()}" for _, r in df_clean.iterrows()]
         full_catalog_str = "\n".join(full_catalog_lines)
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1alpha"))
         progress_bar = st.progress(0)
         status_text = st.empty()
         total_files = len(uploaded_images)
