@@ -1,7 +1,19 @@
 import hashlib
 import hmac
+import math
 import time
 import requests
+
+
+def _safe_float(val, default=0.0):
+    if val is None:
+        return default
+    try:
+        f = float(val)
+        return default if math.isnan(f) or math.isinf(f) else f
+    except (ValueError, TypeError):
+        return default
+
 
 class ICashClient:
     def __init__(self, base_url, api_key, secret_key, warehouse_id, user_id=2):
@@ -73,6 +85,8 @@ class ICashClient:
 
     def create_draft_delivery(self, store_id, cash_register_id, contragent_id, doc_number, rows, doc_date=""):
         clean_doc_num = str(doc_number or "").strip()
+        clean_doc_date = str(doc_date or "").strip()
+
         op_params = {
             "ImportSource": "FakturiApp",
             "ImportRefID": clean_doc_num[:30],
@@ -81,6 +95,8 @@ class ICashClient:
             "StoreID": int(store_id),
             "Comment": f"Фактура № {clean_doc_num}" if clean_doc_num else "Автоматичен импорт от FakturiApp"
         }
+        if clean_doc_date:
+            op_params["Date"] = clean_doc_date
         if contragent_id:
             op_params["ContragentID"] = int(contragent_id)
 
@@ -91,15 +107,21 @@ class ICashClient:
         operation_id = op_res["data"]["OperationID"]
         added_count = 0
         skipped = []
+
         for r in rows:
             art_no = r.get("Артикулен номер")
-            if art_no is None or str(art_no).strip() == "" or str(art_no) == "nan":
-                skipped.append(r.get("_Проверка (Фактура -> Номенклатура)", "Неизвестен ред"))
+            art_num_float = _safe_float(art_no, default=-1.0)
+            if art_num_float <= 0:
+                skipped.append(str(r.get("_Проверка (Фактура -> Номенклатура)") or r.get("Артикул") or "Неизвестен ред"))
                 continue
 
-            inv_id = str(int(float(art_no)))
-            qty = float(r.get("Kоличество", 0))
-            price = float(r.get("Доставна цена без ДДС", 0))
+            inv_id = str(int(art_num_float))
+            qty = _safe_float(r.get("Kоличество"), default=0.0)
+            if qty <= 0:
+                skipped.append(f"Арт № {inv_id}: нулево или невалидно количество")
+                continue
+
+            price = _safe_float(r.get("Доставна цена без ДДС"), default=0.0)
             if price <= 0:
                 price = 0.0001
 
