@@ -193,12 +193,13 @@ def normalize_text(s):
         return f"{norm_str} ({phonetic})"
     return norm_str
 
-def find_nomen_art_by_keywords(df_nomen, required_keywords):
+def find_nomen_art_by_keywords(df_nomen, required_keywords, excluded_keywords=None):
     if df_nomen is None or df_nomen.empty:
         return None, None
+    excluded_keywords = excluded_keywords or []
     for _, row in df_nomen.iterrows():
         nm = str(row.get('Име на артикул', '')).lower()
-        if all(kw.lower() in nm for kw in required_keywords):
+        if all(kw.lower() in nm for kw in required_keywords) and not any(ex.lower() in nm for ex in excluded_keywords):
             return float(row['_art']), str(row.get('Име на артикул', ''))
     return None, None
 
@@ -220,6 +221,7 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
                 art = float(m.group(2))
                 return art, f"[Правило] Арт No {int(art)}"
 
+    # Категорийни правила за VEEV ONE и VEEV in Prime (строго разделени!):
     if ("veev" in name_norm or "виев" in name_norm):
         is_device = any(w in raw_lower for w in ["у-во", "устройство", "кит", "kit", "device"])
         is_pod = any(w in raw_lower for w in ["теч", "пълнител", "1бр", "2бр", "амбър", "тюркоаз", "индиго", "манго", "ментол", "бер", "грозд", "диня", "ябълк", "прасков", "капсул", "pod"])
@@ -230,23 +232,29 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
                 art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["veev", "prime", "устройство"])
                 if art_found is not None:
                     return art_found, f"[Правило] {nm_found}"
-                return 2987.0, "[Правило] VEEV in Prime устройство"
             else:
                 art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["veev", "prime", "пълнител"])
                 if art_found is not None:
                     return art_found, f"[Правило] {nm_found}"
                 return 3439.0, "[Правило] Veev in Prime пълнител (Арт No 3439)"
         else:
+            # VEEV ONE (без Prime): търсим артикул с 'one' и 'veev', и изключваме 'prime'!
             if is_device:
-                art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["one", "veev", "устройство"])
+                art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["one", "veev", "устройство"], excluded_keywords=["prime"])
                 if art_found is not None:
                     return art_found, f"[Правило] {nm_found}"
                 return 2987.0, "[Правило] ONE VEEV устройство (Арт No 2987)"
             elif is_pod:
-                art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["veev", "пълнител"])
+                art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["one", "veev", "пълнител"], excluded_keywords=["prime"])
                 if art_found is not None:
                     return art_found, f"[Правило] {nm_found}"
-                return 3439.0, "[Правило] Veev in Prime пълнител (Арт No 3439)"
+                art_found2, nm_found2 = find_nomen_art_by_keywords(df_nomen, ["veev", "пълнител"], excluded_keywords=["prime"])
+                if art_found2 is not None:
+                    return art_found2, f"[Правило] {nm_found2}"
+                # Ако в номенклатурата има само един артикул за пълнител VEEV (напр. 3439), взимаме него само като краен резерв
+                art_found3, nm_found3 = find_nomen_art_by_keywords(df_nomen, ["veev", "пълнител"])
+                if art_found3 is not None:
+                    return art_found3, f"[Правило] {nm_found3}"
 
     if "шато карнобат" in name_norm and ("3л" in name_norm or "3 l" in name_norm):
         return 10.0, "[Правило] Шато Карнобат 3л (Арт No 10)"
@@ -520,7 +528,7 @@ MATCHING RULES:
    - ДЕЛИА -> Delia
    - ТЕРЕА -> Terea
    - МУРАТИ -> Murati OR Muratti (catalog spells some as MURATI and some as MURATTI—they are the exact same brand!)
-   - VEEV ONE / VEEV IN PRIME / ВИЕВ -> Veev in Prime пълнител (for pods/liquids) or ONE VEEV / VEEV in Prime устройство (for devices)
+   - VEEV ONE vs VEEV IN PRIME: NEVER mix 'VEEV ONE' with 'VEEV in Prime'! Match 'VEEV ONE ТЕЧ' to the VEEV ONE pod/liquid item (NOT 'Veev in Prime пълнител'), and 'VEEV ONE У-ВО' to 'ONE VEEV устройство' (Art No 2987).
    - СОФТ ФИЗ / СОФТ ФЮЗ -> Soft Fuse
    - СИЛВЪР / СИНЪР / СИВО -> Silver (ALWAYS match 'МУРАТИ СИВО XS 100' or 'МУРАТИ СИЛВЪР XS 100' to 'MURATI SILVER SLIM' Art No 795, NEVER to 'MURATTI BLUE SLIMS' 796!)
    - СИЛВЪР БЛУ -> Silver (e.g. 'ПАРЛАМЕНТ СИЛВЪР БЛУ' -> 'PARLIAMENT SILVER', NEVER 'MANHATTAN')
@@ -557,9 +565,6 @@ Invoice Items to Match:
                         price_no_vat = float(r.get('unit_price_no_vat', 0.0))
                         net_tot = float(r.get('net_line_total', 0.0))
 
-                        # Математическа корекция по общата стойност на реда (net_line_total):
-                        # Ако Pro моделът е разчел правилно цената и общата стойност на реда,
-                        # но е изместил количеството от съседен ред, възстановяваме точното количество!
                         if net_tot > 0 and price_no_vat > 0 and qty > 0:
                             calc_tot = qty * price_no_vat
                             if abs(calc_tot - net_tot) / net_tot > 0.03:
