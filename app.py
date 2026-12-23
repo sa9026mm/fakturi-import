@@ -28,12 +28,12 @@ class InvoiceRow(BaseModel):
     net_line_total: float = Field(default=0.0, description="Line total WITHOUT VAT printed IMMEDIATELY BELOW this product name after '=' (e.g. in '20 X 2.917 = 58.34', net_line_total is 58.34)")
 
 class InvoiceData(BaseModel):
-    supplier_eik: str = Field(default="", description="9-digit EIK / Bulstat of the supplier (ЕИК на доставчика), NOT the buyer СТЕО 17 (205840843)")
+    supplier_eik: str = Field(default="", description="9-digit EIK / Bulstat of the supplier from the top header (e.g. '200123688'), NEVER the buyer СТЕО 17 (205840843)")
     doc_number: str = Field(description="Invoice or delivery note number")
-    supplier_name: str = Field(default="", description="Legal company name of the SELLER / ISSUER from the 'Доставчик' / 'Изпълнител' block (e.g. 'КРОНОС 99 ООД', 'КОКА-КОЛА ХЕЛЕНИК БОТЪЛИНГ КЪМПАНИ БЪЛГАРИЯ АД'), NEVER a store/site label like 'БЕЗ СТАЦИОНАРЕН ОБЕКТ' and NEVER the buyer 'СТЕО 17'")
+    supplier_name: str = Field(default="", description="Legal company name printed at the very top of the receipt/invoice (e.g. 'КРОНОС ДИСТРИБЮШЪН БЪЛГАРИЯ АД'), NEVER digits, NEVER 'БЕЗ СТАЦИОНАРЕН ОБЕКТ', and NEVER 'СТЕО 17'")
     currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN'")
     rows: list[InvoiceRow]
-    doc_date: str = Field(default="", description="Invoice date in YYYY-MM-DD format (e.g. 2026-12-04)")
+    doc_date: str = Field(default="", description="Invoice date in YYYY-MM-DD format (e.g. 2026-12-21)")
 
 class CandidateChoice(BaseModel):
     row_index: int
@@ -137,9 +137,11 @@ def resolve_supplier_brand_context(supplier_name, supplier_eik, suppliers_list=N
     if eik_clean == "205840843":
         eik_clean = ""
 
-    resolved_name = str(supplier_name or "").strip()
-    if "стационарен" in resolved_name.lower() or "стео" in resolved_name.lower():
+    raw_sup = str(supplier_name or "").strip()
+    if raw_sup.isdigit() or "стационарен" in raw_sup.lower() or "стео" in raw_sup.lower():
         resolved_name = ""
+    else:
+        resolved_name = raw_sup
 
     # Проверка по ЕИК в contragents.xls.xls или в заредения списък от I-CASH
     if len(eik_clean) >= 9:
@@ -167,9 +169,12 @@ def resolve_supplier_brand_context(supplier_name, supplier_eik, suppliers_list=N
     low = (resolved_name + " " + eik_clean).lower()
     brand_keywords = []
     brand_label = ""
-    if "кронос" in low or "kronos" in low or eik_clean == "121133087":
+    # Кронос Дистрибюшън България АД: ЕИК 200123688 (плюс възможни OCR варианти 200133087 / 121133087)
+    if "кронос" in low or "kronos" in low or eik_clean in ("200123688", "200133087", "121133087") or eik_clean.startswith("2001236"):
         brand_keywords = ["кронос", "kronos"]
         brand_label = "Кронос (Kronos)"
+        if not resolved_name:
+            resolved_name = "КРОНОС ДИСТРИБЮШЪН БЪЛГАРИЯ АД"
     elif "гривас" in low or "grivas" in low:
         brand_keywords = ["гривас", "grivas"]
         brand_label = "Гривас (Grivas)"
@@ -198,9 +203,8 @@ def resolve_supplier_brand_context(supplier_name, supplier_eik, suppliers_list=N
         brand_keywords = ["давидов", "вест", "галуаз"]
         brand_label = "Импириъл Табако"
     else:
-        # Извличаме основната отличителна дума от името на фирмата доставчик
         cleaned_sup = re.sub(r'\b(еоод|оод|ад|еад|ет|сд|кд|фирма|търговия|дистрибуция|българия|софия|пловдив|варна|бургас|99|2000|ltd|eood|ood)\b', ' ', resolved_name.lower())
-        tokens = [t for t in re.sub(r'[^а-яa-z0-9\s]', ' ', cleaned_sup).split() if len(t) >= 3]
+        tokens = [t for t in re.sub(r'[^а-яa-z0-9\s]', ' ', cleaned_sup).split() if len(t) >= 3 and not t.isdigit()]
         if tokens:
             brand_keywords = tokens[:2]
             brand_label = resolved_name
@@ -588,7 +592,7 @@ CRITICAL RULES:
 4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
    - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box. If the invoice already lists individual pieces (e.g. '5' pcs at '0.288' = '1.44'), set pieces_per_pack = 1.
 5) All prices are WITHOUT VAT, so NEVER divide by 1.20.
-6) SUPPLIER: Always extract the legal SELLER/ISSUER company name (e.g. 'КРОНОС 99 ООД', 'КОКА-КОЛА ХЕЛЕНИК...', 'ФИЛИП МОРИС БЪЛГАРИЯ ЕООД') and 9-digit EIK from the 'Доставчик / Изпълнител' section (NEVER a store/site note like 'БЕЗ СТАЦИОНАРЕН ОБЕКТ' and NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
+6) SUPPLIER: Always extract the legal SELLER/ISSUER company name printed at the very top of the receipt/invoice (e.g. '"КРОНОС ДИСТРИБЮШЪН БЪЛГАРИЯ" АД', 'КОКА-КОЛА ХЕЛЕНИК...', 'ФИЛИП МОРИС БЪЛГАРИЯ ЕООД') and 9-digit EIK (e.g. '200123688') from the top header (NEVER a store/site note like 'БЕЗ СТАЦИОНАРЕН ОБЕКТ', NEVER a number in supplier_name, and NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData, is_ocr=True)
                     data = json.loads(response.text)
@@ -605,7 +609,6 @@ CRITICAL RULES:
                     if resolved_sup_name:
                         data["supplier_name"] = resolved_sup_name
 
-                    # Извличаме подсписък от номенклатурата, съдържащ името/марката на доставчика (напр. Кронос)
                     supplier_catalog_lines = []
                     if brand_kws:
                         for _, r in df_clean.iterrows():
@@ -631,8 +634,8 @@ CRITICAL RULES:
                             supplier_hint_block = f"""
 SUPPLIER / BRAND PRIORITY (CRITICAL!):
 - This invoice is issued by supplier: '{brand_lbl}' (EIK: {data.get('supplier_eik', '')}).
-- In the store nomenclature, products from this supplier often include the supplier/brand name in their title (for example, items from supplier 'Кронос' contain 'Кронос' in the catalog name, NOT competitor brands like 'Гривас'!).
-- ALWAYS search and prioritize matching items from the Supplier-Specific Catalog Subset below FIRST! NEVER match a product from '{brand_lbl}' to a competitor brand (such as 'Гривас' when supplier is 'Кронос') if a matching item with '{brand_lbl}' exists!
+- In the store nomenclature, products from this supplier often include the supplier/brand name in their title (for example, items from supplier 'Кронос' contain 'Кронос' in the catalog name, NOT competitor brands like 'Гривас' or 'Елит'!).
+- ALWAYS search and prioritize matching items from the Supplier-Specific Catalog Subset below FIRST! NEVER match a product from '{brand_lbl}' to a competitor brand (such as 'Гривас' or 'Елит' when supplier is 'Кронос') if a matching item with '{brand_lbl}' exists!
 
 Supplier-Specific Catalog Subset for '{brand_lbl}' (Art No: Name):
 {sup_items_preview}
@@ -641,7 +644,7 @@ Supplier-Specific Catalog Subset for '{brand_lbl}' (Art No: Name):
 {supplier_hint_block}
 MATCHING RULES:
 1) SUPPLIER / BRAND MATCHING FIRST:
-   - If the invoice is from supplier '{brand_lbl or data.get("supplier_name", "")}', strongly prefer catalog items that contain that supplier/brand name (e.g. 'Кронос' for Kronos invoices, 'Гривас' for Grivas invoices, 'Кока Кола' for Coca-Cola HBC). NEVER pick a competitor brand name (like 'Гривас' on a 'Кронос' invoice) when the catalog has a matching item for '{brand_lbl or data.get("supplier_name", "")}'!
+   - If the invoice is from supplier '{brand_lbl or data.get("supplier_name", "")}', strongly prefer catalog items that contain that supplier/brand name (e.g. 'Кронос' for Kronos invoices, 'Гривас' for Grivas invoices, 'Кока Кола' for Coca-Cola HBC). NEVER pick a competitor brand name (like 'Гривас' or 'Елит' on a 'Кронос' invoice) when the catalog has a matching item for '{brand_lbl or data.get("supplier_name", "")}'!
 2) Transliterate Cyrillic/Latin brand names and variants accurately (use the 'translit' hint too):
    - МАРЛБОРО -> Marlboro (Note: if an invoice line says just 'ТТ ЧЕРВЕНО 100 2026' without a brand name, it is 'MARLBORO RED 100'!)
    - ПАРЛАМЕНТ -> Parliament, ДЕЛИА -> Delia, ТЕРЕА -> Terea, МУРАТИ -> Murati/Muratti, Л&М -> L&M
