@@ -19,6 +19,7 @@ st.title("Автоматичен импорт на фактури")
 
 class InvoiceRow(BaseModel):
     invoice_row_no: int = Field(description="Exact printed row number (1, 2, 3...) from the left margin of the invoice")
+    raw_block_text: str = Field(default="", description="Exact verbatim multi-line text of this numbered item block from the invoice, including the '<qty> X <price> = <total>' line below the name if present")
     doc_name: str = Field(description="Exact product name printed on the top line of this numbered block")
     barcode: str = Field(default="", description="Barcode/EAN if printed on invoice, otherwise empty")
     raw_qty: float = Field(description="Quantity printed IMMEDIATELY BELOW this product name (e.g. in '20 X 2.917 = 58.34', raw_qty is 20)")
@@ -107,7 +108,7 @@ def save_rules_to_github(new_rules_text):
     except Exception as e:
         return False, f"Грешка при запис в GitHub: {e}"
 
-def prepare_file(uploaded_file, max_size=2600):
+def prepare_file(uploaded_file, max_size=2800):
     if uploaded_file.name.lower().endswith(".pdf"):
         return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
     image = Image.open(uploaded_file)
@@ -116,9 +117,20 @@ def prepare_file(uploaded_file, max_size=2600):
     if max(image.size) > max_size:
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=93)
+    image.save(buf, format="JPEG", quality=94)
     buf.seek(0)
     return Image.open(buf)
+
+def parse_qty_price_from_block(raw_block_text):
+    if not raw_block_text:
+        return None, None, None
+    m = re.search(r'(\d+(?:[\.,]\d+)?)\s*[xхXХ*]\s*(\d+(?:[\.,]\d+)?)\s*=\s*(\d+(?:[\.,]\d+)?)', str(raw_block_text))
+    if m:
+        q = float(m.group(1).replace(',', '.'))
+        p = float(m.group(2).replace(',', '.'))
+        t = float(m.group(3).replace(',', '.'))
+        return q, p, t
+    return None, None, None
 
 def clean_invoice_item_name(s):
     s = str(s).strip()
@@ -487,21 +499,37 @@ if st.button("Генерирай файлове за импорт", type="primar
                 content_item = prepare_file(img_file)
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
-1) TWO-LINE BLOCK LAYOUT (IMPORTANT FOR THERMAL RECEIPTS / NARROW INVOICES):
-   - Many Bulgarian invoices print each item as a TWO-LINE block:
-     Line A (top): `<row_no> <product_name>` (e.g. `13 ТТ МАРЛБОРО ГОЛД 2026 4.10EUR`)
-     Line B (indented directly BELOW Line A): `<qty> X <unit_price> = <line_total>` (e.g. `10 X 3.235 = 32.35 евро`)
-   - You MUST pair every `<product_name>` on Line A with the `<qty> X <unit_price> = <line_total>` printed IMMEDIATELY BELOW IT on Line B (NEVER take the `<qty> X <unit_price> = <line_total>` from the line ABOVE!).
-   - For tabular invoices where all columns are on a single horizontal line, match each product name to the quantity, unit price, and total on that exact horizontal line.
+1) TWO-LINE BLOCK LAYOUT (THERMAL RECEIPTS / NARROW INVOICES):
+   - Notice how each numbered item is structured as a TWO-LINE block bounded by the next item number on the left margin:
+     `4 ТТ ТЕРЕА РУСЕТ 2026 3.70EUR`
+     `    20 X 2.917 = 58.34 евро`
+     `5 ТТ ТЕРЕА СИЕНА 2026 3.70EUR`
+     `    10 X 2.917 = 29.17 евро`
+     `6 ТТ ТЕРЕА СИЛВЪР 2026 3.70EUR`
+     `    20 X 2.917 = 58.34 евро`
+     `7 ТТ ТЕРЕА СОФТ ФЮЗ 2026 3.70EUR`
+     `    20 X 2.917 = 58.34 евро`
+     `8 ТТ ТЕРЕА ТИЙК 2026 3.70EUR`
+     `    10 X 2.917 = 29.17 евро`
+     `11 ТТ МАРЛБОРО КРАФТЕД СИН 100 2026 3.30`
+     `    10 X 2.607 = 26.07 евро`
+     `12 ТТ МАРЛБОРО ФАЙН ТЪЧ XL 2026 3.80EUR`
+     `    20 X 3.002 = 60.04 евро`
+     `13 ТТ МАРЛБОРО ГОЛД 2026 4.10EUR`
+     `    10 X 3.235 = 32.35 евро`
+     `14 ТТ МАРЛБОРО ТЪЧ XL 2026 3.80EUR`
+     `    20 X 3.002 = 60.04 евро`
+   - In `raw_block_text`, transcribe BOTH lines of that numbered block together verbatim (the top name line AND the indented `<qty> X <price> = <total>` line directly beneath it, BEFORE the next row number on the left).
+   - Extract `raw_qty`, `unit_price_no_vat`, and `net_line_total` strictly from the `<qty> X <price> = <total>` line inside that same block!
+   - For standard single-line tabular invoices, match each product name to the quantity, unit price, and total on that exact horizontal line.
 2) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-3) ACCURATE BULGARIAN OCR: Read Cyrillic product names with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИВО XS 100', 'МУРАТИ СИНЬО XS 100', 'VEEV ONE', 'VEEV IN PRIME'.
-4) DISCOUNTS & 100% BONUS LINES:
+3) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value, set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product.
    - If there is a partial trade discount, subtract it so net_line_total is the final net total after discount.
-5) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
+4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
    - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box. If the invoice already lists individual pieces (e.g. '10 X 3.235 = 32.35'), set pieces_per_pack = 1.
-6) All prices are WITHOUT VAT, so NEVER divide by 1.20.
-7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
+5) All prices are WITHOUT VAT, so NEVER divide by 1.20.
+6) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData, is_ocr=True)
                     data = json.loads(response.text)
@@ -561,9 +589,18 @@ Invoice Items to Match:
                     for i, r in enumerate(rows_data):
                         raw_q = float(r.get('raw_qty', 1))
                         ppp = max(1, int(r.get('pieces_per_pack', 1)))
-                        qty = raw_q * ppp
                         price_no_vat = float(r.get('unit_price_no_vat', 0.0))
                         net_tot = float(r.get('net_line_total', 0.0))
+
+                        # Ако в raw_block_text е транскрибиран редът '<qty> X <price> = <total>', извличаме числата директно от него
+                        blk_q, blk_p, blk_t = parse_qty_price_from_block(r.get('raw_block_text', ''))
+                        if blk_q is not None and blk_p is not None and blk_t is not None:
+                            if blk_t > 0 and abs(blk_q * blk_p - blk_t) / blk_t <= 0.02:
+                                raw_q = blk_q
+                                price_no_vat = blk_p
+                                net_tot = blk_t
+
+                        qty = raw_q * ppp
 
                         if net_tot > 0 and price_no_vat > 0 and qty > 0:
                             calc_tot = qty * price_no_vat
