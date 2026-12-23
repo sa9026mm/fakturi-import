@@ -108,7 +108,7 @@ def save_rules_to_github(new_rules_text):
     except Exception as e:
         return False, f"Грешка при запис в GitHub: {e}"
 
-def prepare_file(uploaded_file, max_size=2800):
+def prepare_file(uploaded_file, max_size=2200):
     if uploaded_file.name.lower().endswith(".pdf"):
         return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
     image = Image.open(uploaded_file)
@@ -117,7 +117,7 @@ def prepare_file(uploaded_file, max_size=2800):
     if max(image.size) > max_size:
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=94)
+    image.save(buf, format="JPEG", quality=92)
     buf.seek(0)
     return Image.open(buf)
 
@@ -143,7 +143,6 @@ def resolve_supplier_brand_context(supplier_name, supplier_eik, suppliers_list=N
     else:
         resolved_name = raw_sup
 
-    # Проверка по ЕИК в contragents.xls.xls или в заредения списък от I-CASH
     if len(eik_clean) >= 9:
         if os.path.exists("contragents.xls.xls"):
             try:
@@ -169,7 +168,6 @@ def resolve_supplier_brand_context(supplier_name, supplier_eik, suppliers_list=N
     low = (resolved_name + " " + eik_clean).lower()
     brand_keywords = []
     brand_label = ""
-    # Кронос Дистрибюшън България АД: ЕИК 200123688 (плюс възможни OCR варианти 200133087 / 121133087)
     if "кронос" in low or "kronos" in low or eik_clean in ("200123688", "200133087", "121133087") or eik_clean.startswith("2001236"):
         brand_keywords = ["кронос", "kronos"]
         brand_label = "Кронос (Kronos)"
@@ -421,7 +419,8 @@ def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
     return best_id
 
 def generate_with_fallback(client, contents_list, schema, is_ocr=False):
-    models_to_try = ["gemini-3.1-pro-preview", "gemini-3.1-flash-lite", "gemini-3-flash-preview"] if is_ocr else ["gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+    # Използваме бързия и прецизен gemini-3-flash-preview за скорост, с резервен gemini-3.1-pro-preview
+    models_to_try = ["gemini-3-flash-preview", "gemini-3.1-pro-preview"] if is_ocr else ["gemini-3.1-flash-lite", "gemini-3-flash-preview"]
     last_error = None
     for model_name in models_to_try:
         for attempt in range(2):
@@ -440,7 +439,7 @@ def generate_with_fallback(client, contents_list, schema, is_ocr=False):
                 last_error = e
                 err_str = str(e)
                 if any(k in err_str.lower() for k in ["503", "504", "429", "overloaded", "demand", "deadline", "timeout"]):
-                    time.sleep(2)
+                    time.sleep(1.5)
                     continue
                 else:
                     break
@@ -635,7 +634,8 @@ CRITICAL RULES:
 SUPPLIER / BRAND PRIORITY (CRITICAL!):
 - This invoice is issued by supplier: '{brand_lbl}' (EIK: {data.get('supplier_eik', '')}).
 - In the store nomenclature, products from this supplier often include the supplier/brand name in their title (for example, items from supplier 'Кронос' contain 'Кронос' in the catalog name, NOT competitor brands like 'Гривас' or 'Елит'!).
-- ALWAYS search and prioritize matching items from the Supplier-Specific Catalog Subset below FIRST! NEVER match a product from '{brand_lbl}' to a competitor brand (such as 'Гривас' or 'Елит' when supplier is 'Кронос') if a matching item with '{brand_lbl}' exists!
+- Note also: in Bulgarian store catalogs, 'Суров' / 'Печен' may be written slightly differently or omitted (e.g. 'Бадем Кронос 70гр.' matches 'БАДЕМ 70 ГР', 'Шам фъстък Кронос 70гр.' matches 'ШАМ ФЪСТЪК 70ГР')—ALWAYS pick the matching nut/product with '{brand_lbl}' from the Supplier-Specific Catalog Subset below!
+- NEVER match a product from '{brand_lbl}' to a competitor brand (such as 'Гривас' or 'Елит' when supplier is 'Кронос')!
 
 Supplier-Specific Catalog Subset for '{brand_lbl}' (Art No: Name):
 {sup_items_preview}
