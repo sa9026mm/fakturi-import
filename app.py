@@ -18,13 +18,13 @@ st.set_page_config(page_title="Импорт на фактури", layout="wide")
 st.title("Автоматичен импорт на фактури")
 
 class InvoiceRow(BaseModel):
-    invoice_row_no: int = Field(default=0, description="Sequential row number printed on the invoice (1, 2, 3...) if present")
-    doc_name: str = Field(description="Exact product name from the invoice")
+    invoice_row_no: int = Field(description="Exact printed row number (1, 2, 3...) from the first column of the invoice")
+    doc_name: str = Field(description="Exact product name printed on this row")
     barcode: str = Field(default="", description="Barcode/EAN if printed on invoice, otherwise empty")
-    raw_qty: float = Field(description="Quantity printed in the Quantity (К-во / Брой) column on the invoice")
-    pieces_per_pack: int = Field(default=1, description="Pieces per pack ONLY if the invoice bills by pack/box AND the unit price printed on the invoice is for the ENTIRE pack/box (e.g. 1 pack of 12 bottles priced at 14.40). If the quantity is already in individual pieces or unit price is for 1 single piece, return 1.")
-    unit_price_no_vat: float = Field(description="Final net unit price WITHOUT VAT for 1 single piece after all discounts. If line has 100% discount or net line total is 0.00, return 0.0. All prices in these invoices are WITHOUT VAT, so NEVER divide by 1.20.")
-    net_line_total: float = Field(default=0.0, description="Final net line total WITHOUT VAT printed in the Total/Amount (Стойност / Сума) column after all discounts (0.0 if bonus/free)")
+    raw_qty: float = Field(description="Quantity printed in the Quantity (К-во / Брой) column on THIS exact row")
+    pieces_per_pack: int = Field(default=1, description="Pieces per pack ONLY if the invoice bills by pack/box AND the unit price printed on the invoice is for the ENTIRE pack/box. Otherwise 1.")
+    unit_price_no_vat: float = Field(description="Final net unit price WITHOUT VAT for 1 single piece printed on THIS exact row after discounts. Never shift prices from adjacent rows!")
+    net_line_total: float = Field(default=0.0, description="Final net line total WITHOUT VAT printed in the Total/Amount column on THIS exact row")
 
 class InvoiceData(BaseModel):
     supplier_eik: str = Field(default="", description="9-digit EIK / Bulstat of the supplier (ЕИК на доставчика), NOT the buyer СТЕО 17 (205840843)")
@@ -483,16 +483,17 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) as product rows with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-2) ACCURATE BULGARIAN OCR & STRICT HORIZONTAL LINE LOCK: Read Cyrillic product names on each exact horizontal line with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР XS 100', 'МУРАТИ СИНЬО XS 100', 'VEEV ONE', 'VEEV IN PRIME'. NEVER shift product names up or down across rows, and NEVER read the exact same product line twice onto two different row numbers! Verify that each row's product name, quantity, and unit price belong to the exact same printed row number (1, 2, 3... 27).
-3) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
-4) DISCOUNTS & 100% BONUS LINES:
+2) ACCURATE BULGARIAN OCR & STRICT HORIZONTAL LINE LOCK: Read Cyrillic product names on each exact horizontal line with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР XS 100', 'МУРАТИ СИНЬО XS 100', 'VEEV ONE', 'VEEV IN PRIME'.
+   - NEVER shift quantities or prices up or down between adjacent rows! Read the row number, product name, quantity (К-во), unit price (Ед. цена), and line total (Стойност) strictly along the SAME horizontal line across the table.
+   - Verify mathematically on EVERY single row that: raw_qty * unit_price_no_vat == net_line_total (to 2 decimal places). If raw_qty * unit_price_no_vat != net_line_total, re-read the horizontal row because you shifted a number from another row!
+3) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
    - If there is a partial trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
-5) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
+4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
    - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box (for example: '3' packs of 'ВОДКА ФЛИРТ 0.5л /X 6/' where 1 pack costs 19.48 and total is 58.44 -> raw_qty=3, pieces_per_pack=6, unit_price_no_vat=19.48/6=3.2467).
    - If the invoice already lists individual pieces (e.g. '10' pcs of 'ЛОТО ПИЦА 75 ГР. /X 24/' at 0.675 each = 6.75 total), set pieces_per_pack = 1 and unit_price_no_vat = 0.675!
-6) All prices are WITHOUT VAT, so NEVER divide by 1.20.
-7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
+5) All prices are WITHOUT VAT, so NEVER divide by 1.20.
+6) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData, is_ocr=True)
                     data = json.loads(response.text)
@@ -556,11 +557,14 @@ Invoice Items to Match:
                         price_no_vat = float(r.get('unit_price_no_vat', 0.0))
                         net_tot = float(r.get('net_line_total', 0.0))
 
+                        # Математическа корекция по общата стойност на реда (net_line_total):
+                        # Ако Pro моделът е разчел правилно цената и общата стойност на реда,
+                        # но е изместил количеството от съседен ред, възстановяваме точното количество!
                         if net_tot > 0 and price_no_vat > 0 and qty > 0:
                             calc_tot = qty * price_no_vat
-                            if abs(calc_tot - net_tot) / net_tot > 0.15:
+                            if abs(calc_tot - net_tot) / net_tot > 0.03:
                                 inferred_qty = round(net_tot / price_no_vat)
-                                if inferred_qty >= 1 and abs(inferred_qty * price_no_vat - net_tot) / net_tot <= 0.05:
+                                if inferred_qty >= 1 and abs(inferred_qty * price_no_vat - net_tot) / net_tot <= 0.02:
                                     qty = float(inferred_qty)
 
                         art_no, match_info = resolved.get(i, (None, "Не е намерен в номенклатурата"))
