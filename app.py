@@ -30,7 +30,7 @@ class InvoiceRow(BaseModel):
 class InvoiceData(BaseModel):
     supplier_eik: str = Field(default="", description="9-digit EIK / Bulstat of the supplier (ЕИК на доставчика), NOT the buyer СТЕО 17 (205840843)")
     doc_number: str = Field(description="Invoice or delivery note number")
-    supplier_name: str = Field(default="", description="Supplier / issuer company name from the invoice (Доставчик / Изпълнител), NEVER the buyer СТЕО 17")
+    supplier_name: str = Field(default="", description="Legal company name of the SELLER / ISSUER from the 'Доставчик' / 'Изпълнител' block (e.g. 'КРОНОС 99 ООД', 'КОКА-КОЛА ХЕЛЕНИК БОТЪЛИНГ КЪМПАНИ БЪЛГАРИЯ АД'), NEVER a store/site label like 'БЕЗ СТАЦИОНАРЕН ОБЕКТ' and NEVER the buyer 'СТЕО 17'")
     currency: str = Field(default="EUR", description="Currency: 'EUR' or 'BGN'")
     rows: list[InvoiceRow]
     doc_date: str = Field(default="", description="Invoice date in YYYY-MM-DD format (e.g. 2026-12-04)")
@@ -131,6 +131,81 @@ def parse_qty_price_from_block(raw_block_text):
         t = float(m.group(3).replace(',', '.'))
         return q, p, t
     return None, None, None
+
+def resolve_supplier_brand_context(supplier_name, supplier_eik, suppliers_list=None):
+    eik_clean = re.sub(r'\D', '', str(supplier_eik or ''))
+    if eik_clean == "205840843":
+        eik_clean = ""
+
+    resolved_name = str(supplier_name or "").strip()
+    if "стационарен" in resolved_name.lower() or "стео" in resolved_name.lower():
+        resolved_name = ""
+
+    # Проверка по ЕИК в contragents.xls.xls или в заредения списък от I-CASH
+    if len(eik_clean) >= 9:
+        if os.path.exists("contragents.xls.xls"):
+            try:
+                df_c = pd.read_excel("contragents.xls.xls")
+                for _, row in df_c.iterrows():
+                    row_str = " ".join(str(v) for v in row.values)
+                    if eik_clean in re.sub(r'\D', '', row_str):
+                        for col in df_c.columns:
+                            val = str(row[col]).strip()
+                            if len(val) > 3 and not val.isdigit() and "стационарен" not in val.lower():
+                                resolved_name = val
+                                break
+                        break
+            except Exception:
+                pass
+        if not resolved_name and suppliers_list:
+            for s in suppliers_list:
+                s_eik = re.sub(r'\D', '', str(s.get("Bulstat", "") or s.get("EIK", "") or s.get("ContragentBulstat", "")))
+                if s_eik and eik_clean in s_eik:
+                    resolved_name = str(s.get("ContragentName", "")).strip()
+                    break
+
+    low = (resolved_name + " " + eik_clean).lower()
+    brand_keywords = []
+    brand_label = ""
+    if "кронос" in low or "kronos" in low or eik_clean == "121133087":
+        brand_keywords = ["кронос", "kronos"]
+        brand_label = "Кронос (Kronos)"
+    elif "гривас" in low or "grivas" in low:
+        brand_keywords = ["гривас", "grivas"]
+        brand_label = "Гривас (Grivas)"
+    elif "кока" in low or "хеленик" in low or "coca" in low:
+        brand_keywords = ["кока", "кола", "фанта", "спрайт", "швепс", "фюз", "банкя", "капи", "монстър"]
+        brand_label = "Кока-Кола ХБК"
+    elif "загорка" in low or "zagorka" in low:
+        brand_keywords = ["загорка", "ариана", "хайнекен", "старопрамен", "амстел", "столично"]
+        brand_label = "Загорка"
+    elif "каменица" in low or "kamenitza" in low:
+        brand_keywords = ["каменица", "астика", "бургаско", "стела", "бекс", "старопрамен"]
+        brand_label = "Каменица"
+    elif "карлсберг" in low or "carlsberg" in low:
+        brand_keywords = ["шуменско", "пиринско", "карлсберг", "туборг"]
+        brand_label = "Карлсберг"
+    elif "филип морис" in low or "philip morris" in low or eik_clean == "131012382":
+        brand_keywords = ["марлборо", "парламент", "делиа", "тереа", "мурати", "л&м", "veev"]
+        brand_label = "Филип Морис"
+    elif "бритиш" in low or "bat" in low:
+        brand_keywords = ["дънхил", "ротманс", "лаки", "гло", "нео", "veo", "vuse"]
+        brand_label = "Бритиш Американ Табако"
+    elif "джапан" in low or "jti" in low:
+        brand_keywords = ["уинстън", "камел", "собрание", "плум"]
+        brand_label = "JTI"
+    elif "импириъл" in low or "imperial" in low:
+        brand_keywords = ["давидов", "вест", "галуаз"]
+        brand_label = "Импириъл Табако"
+    else:
+        # Извличаме основната отличителна дума от името на фирмата доставчик
+        cleaned_sup = re.sub(r'\b(еоод|оод|ад|еад|ет|сд|кд|фирма|търговия|дистрибуция|българия|софия|пловдив|варна|бургас|99|2000|ltd|eood|ood)\b', ' ', resolved_name.lower())
+        tokens = [t for t in re.sub(r'[^а-яa-z0-9\s]', ' ', cleaned_sup).split() if len(t) >= 3]
+        if tokens:
+            brand_keywords = tokens[:2]
+            brand_label = resolved_name
+
+    return resolved_name, brand_keywords, brand_label
 
 def clean_invoice_item_name(s):
     s = str(s).strip()
@@ -299,7 +374,7 @@ def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
     eik_clean = re.sub(r'\D', '', str(extracted_eik or ''))
     if eik_clean == "205840843":
         eik_clean = ""
-    if "стео" in str(extracted_name or "").lower():
+    if "стео" in str(extracted_name or "").lower() or "стационарен" in str(extracted_name or "").lower():
         extracted_name = ""
 
     if len(eik_clean) >= 9 and os.path.exists("contragents.xls.xls"):
@@ -500,25 +575,9 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) TWO-LINE BLOCK LAYOUT (THERMAL RECEIPTS / NARROW INVOICES):
-   - Notice how each numbered item is structured as a TWO-LINE block bounded by the next item number on the left margin:
+   - If each numbered item is structured as a TWO-LINE block bounded by the next item number on the left margin:
      `4 ТТ ТЕРЕА РУСЕТ 2026 3.70EUR`
      `    20 X 2.917 = 58.34 евро`
-     `5 ТТ ТЕРЕА СИЕНА 2026 3.70EUR`
-     `    10 X 2.917 = 29.17 евро`
-     `6 ТТ ТЕРЕА СИЛВЪР 2026 3.70EUR`
-     `    20 X 2.917 = 58.34 евро`
-     `7 ТТ ТЕРЕА СОФТ ФЮЗ 2026 3.70EUR`
-     `    20 X 2.917 = 58.34 евро`
-     `8 ТТ ТЕРЕА ТИЙК 2026 3.70EUR`
-     `    10 X 2.917 = 29.17 евро`
-     `11 ТТ МАРЛБОРО КРАФТЕД СИН 100 2026 3.30`
-     `    10 X 2.607 = 26.07 евро`
-     `12 ТТ МАРЛБОРО ФАЙН ТЪЧ XL 2026 3.80EUR`
-     `    20 X 3.002 = 60.04 евро`
-     `13 ТТ МАРЛБОРО ГОЛД 2026 4.10EUR`
-     `    10 X 3.235 = 32.35 евро`
-     `14 ТТ МАРЛБОРО ТЪЧ XL 2026 3.80EUR`
-     `    20 X 3.002 = 60.04 евро`
    - In `raw_block_text`, transcribe BOTH lines of that numbered block together verbatim (the top name line AND the indented `<qty> X <price> = <total>` line directly beneath it, BEFORE the next row number on the left).
    - Extract `raw_qty`, `unit_price_no_vat`, and `net_line_total` strictly from the `<qty> X <price> = <total>` line inside that same block!
    - For standard single-line tabular invoices, match each product name to the quantity, unit price, and total on that exact horizontal line.
@@ -527,15 +586,33 @@ CRITICAL RULES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value, set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product.
    - If there is a partial trade discount, subtract it so net_line_total is the final net total after discount.
 4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
-   - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box. If the invoice already lists individual pieces (e.g. '10 X 3.235 = 32.35'), set pieces_per_pack = 1.
+   - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box. If the invoice already lists individual pieces (e.g. '5' pcs at '0.288' = '1.44'), set pieces_per_pack = 1.
 5) All prices are WITHOUT VAT, so NEVER divide by 1.20.
-6) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
+6) SUPPLIER: Always extract the legal SELLER/ISSUER company name (e.g. 'КРОНОС 99 ООД', 'КОКА-КОЛА ХЕЛЕНИК...', 'ФИЛИП МОРИС БЪЛГАРИЯ ЕООД') and 9-digit EIK from the 'Доставчик / Изпълнител' section (NEVER a store/site note like 'БЕЗ СТАЦИОНАРЕН ОБЕКТ' and NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData, is_ocr=True)
                     data = json.loads(response.text)
                     rows_data = data.get('rows', [])
                     unmatched_for_ai = []
                     resolved = {}
+
+                    suppliers_cached = st.session_state.get("icash_suppliers", [])
+                    resolved_sup_name, brand_kws, brand_lbl = resolve_supplier_brand_context(
+                        data.get("supplier_name", ""),
+                        data.get("supplier_eik", ""),
+                        suppliers_cached
+                    )
+                    if resolved_sup_name:
+                        data["supplier_name"] = resolved_sup_name
+
+                    # Извличаме подсписък от номенклатурата, съдържащ името/марката на доставчика (напр. Кронос)
+                    supplier_catalog_lines = []
+                    if brand_kws:
+                        for _, r in df_clean.iterrows():
+                            nm_orig = str(r['Име на артикул']).strip()
+                            nm_low = nm_orig.lower()
+                            if any(kw in nm_low for kw in brand_kws):
+                                supplier_catalog_lines.append(f"{int(r['_art'])}: {nm_orig}")
 
                     for i, r in enumerate(rows_data):
                         art_no, info_str = check_rules_and_barcode(r.get('doc_name', ''), r.get('barcode', ''), df_clean, custom_rules)
@@ -548,25 +625,30 @@ CRITICAL RULES:
 
                     if unmatched_for_ai:
                         rules_hint = f"\nUser custom rules:\n{custom_rules}\n" if custom_rules.strip() else ""
-                        match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the full store nomenclature below.
+                        supplier_hint_block = ""
+                        if brand_lbl:
+                            sup_items_preview = "\n".join(supplier_catalog_lines) if supplier_catalog_lines else "(None with explicit supplier name)"
+                            supplier_hint_block = f"""
+SUPPLIER / BRAND PRIORITY (CRITICAL!):
+- This invoice is issued by supplier: '{brand_lbl}' (EIK: {data.get('supplier_eik', '')}).
+- In the store nomenclature, products from this supplier often include the supplier/brand name in their title (for example, items from supplier 'Кронос' contain 'Кронос' in the catalog name, NOT competitor brands like 'Гривас'!).
+- ALWAYS search and prioritize matching items from the Supplier-Specific Catalog Subset below FIRST! NEVER match a product from '{brand_lbl}' to a competitor brand (such as 'Гривас' when supplier is 'Кронос') if a matching item with '{brand_lbl}' exists!
+
+Supplier-Specific Catalog Subset for '{brand_lbl}' (Art No: Name):
+{sup_items_preview}
+"""
+                        match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the store nomenclature below.
+{supplier_hint_block}
 MATCHING RULES:
-1) Transliterate Cyrillic/Latin brand names and variants accurately (use the 'translit' hint too):
+1) SUPPLIER / BRAND MATCHING FIRST:
+   - If the invoice is from supplier '{brand_lbl or data.get("supplier_name", "")}', strongly prefer catalog items that contain that supplier/brand name (e.g. 'Кронос' for Kronos invoices, 'Гривас' for Grivas invoices, 'Кока Кола' for Coca-Cola HBC). NEVER pick a competitor brand name (like 'Гривас' on a 'Кронос' invoice) when the catalog has a matching item for '{brand_lbl or data.get("supplier_name", "")}'!
+2) Transliterate Cyrillic/Latin brand names and variants accurately (use the 'translit' hint too):
    - МАРЛБОРО -> Marlboro (Note: if an invoice line says just 'ТТ ЧЕРВЕНО 100 2026' without a brand name, it is 'MARLBORO RED 100'!)
-   - ПАРЛАМЕНТ -> Parliament
-   - ДЕЛИА -> Delia
-   - ТЕРЕА -> Terea
-   - МУРАТИ -> Murati OR Muratti (catalog spells some as MURATI and some as MURATTI—they are the exact same brand!)
-   - VEEV ONE vs VEEV IN PRIME: NEVER mix 'VEEV ONE' with 'VEEV in Prime'! Match 'VEEV ONE ТЕЧ' to the VEEV ONE pod/liquid item (NOT 'Veev in Prime пълнител'), and 'VEEV ONE У-ВО' to 'ONE VEEV устройство' (Art No 2987).
-   - СОФТ ФИЗ / СОФТ ФЮЗ -> Soft Fuse
-   - СИЛВЪР / СИНЪР / СИВО -> Silver (ALWAYS match 'МУРАТИ СИВО XS 100' or 'МУРАТИ СИЛВЪР XS 100' to 'MURATI SILVER SLIM' Art No 795, NEVER to 'MURATTI BLUE SLIMS' 796!)
-   - СИЛВЪР БЛУ -> Silver (e.g. 'ПАРЛАМЕНТ СИЛВЪР БЛУ' -> 'PARLIAMENT SILVER', NEVER 'MANHATTAN')
-   - ГОЛД -> Gold, СИН/СИНЬО/БЛУ -> Blue, ЧЕРВЕНО -> Red, ГРИЙН -> Green, ТЪЧ -> Touch, АКВА -> Aqua
-   - XS in Bulgarian tobacco names corresponds to 'XS', 'SUPER SLIM', or 'SLIMS' in the catalog (e.g. 'МУРАТИ СИЛВЪР XS 100' -> 'MURATI SILVER SLIM'; 'ПАРЛАМЕНТ XS СИН 100' -> 'PARLIAMENT XS SUPER SLIM BLUE').
-   - ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
-2) NEVER mix different brands (NEVER match VEEV to ID, NEVER match Parliament to Muratti, NEVER match Delia to Terea, NEVER match Marlboro to L&M).
-3) Match exact color/variant first (Silver -> Silver, Blue -> Blue, Gold -> Gold, Red -> Red, Green -> Green).
-4) Match exact volume/weight (e.g. 0.5л = 500мл, NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy) and exact flavor/type (NEVER match plain vodka to flavored vodka, or savory crackers to chocolate, or food/drinks to cigarettes/detergents).
-5) If no reasonable match of the same brand/type exists in the nomenclature, return empty string "".
+   - ПАРЛАМЕНТ -> Parliament, ДЕЛИА -> Delia, ТЕРЕА -> Terea, МУРАТИ -> Murati/Muratti, Л&М -> L&M
+   - VEEV ONE vs VEEV IN PRIME: NEVER mix 'VEEV ONE' with 'VEEV in Prime'!
+   - СИЛВЪР / СИНЪР / СИВО -> Silver, ГОЛД -> Gold, СИН/СИНЬО/БЛУ -> Blue, ЧЕРВЕНО -> Red, ГРИЙН -> Green, ТЪЧ -> Touch, АКВА -> Aqua.
+3) Match exact product type and weight/volume (e.g. Печен фъстък, Бадем, Кашу, Шам фъстък; 70гр/100гр/140гр; 0.5л = 500мл).
+4) If no reasonable match of the same brand/type exists in the nomenclature, return empty string "".
 {rules_hint}
 Full Store Nomenclature (Art No: Name):
 {full_catalog_str}
@@ -592,7 +674,6 @@ Invoice Items to Match:
                         price_no_vat = float(r.get('unit_price_no_vat', 0.0))
                         net_tot = float(r.get('net_line_total', 0.0))
 
-                        # Ако в raw_block_text е транскрибиран редът '<qty> X <price> = <total>', извличаме числата директно от него
                         blk_q, blk_p, blk_t = parse_qty_price_from_block(r.get('raw_block_text', ''))
                         if blk_q is not None and blk_p is not None and blk_t is not None:
                             if blk_t > 0 and abs(blk_q * blk_p - blk_t) / blk_t <= 0.02:
