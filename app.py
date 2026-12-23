@@ -107,7 +107,7 @@ def save_rules_to_github(new_rules_text):
     except Exception as e:
         return False, f"Грешка при запис в GitHub: {e}"
 
-def prepare_file(uploaded_file, max_size=1400):
+def prepare_file(uploaded_file, max_size=2000):
     if uploaded_file.name.lower().endswith(".pdf"):
         return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
     image = Image.open(uploaded_file)
@@ -116,7 +116,7 @@ def prepare_file(uploaded_file, max_size=1400):
     if max(image.size) > max_size:
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=85)
+    image.save(buf, format="JPEG", quality=90)
     buf.seek(0)
     return Image.open(buf)
 
@@ -140,6 +140,16 @@ def clean_invoice_item_name(s):
     s = re.sub(r'ТЕЧ\.ШОКОЛАД', 'Течен шоколад', s, flags=re.IGNORECASE)
     return " ".join(s.split())
 
+def cyrillic_to_latin_phonetic(text):
+    mapping = {
+        'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ж': 'zh',
+        'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm', 'н': 'n',
+        'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u', 'ф': 'f',
+        'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'sht', 'ъ': 'a', 'ь': '',
+        'ю': 'yu', 'я': 'ya'
+    }
+    return "".join(mapping.get(ch, ch) for ch in text.lower())
+
 def normalize_text(s):
     s = clean_invoice_item_name(s).lower()
     s = s.replace(",", ".")
@@ -158,21 +168,29 @@ def normalize_text(s):
         "хайнекен": "heineken", "девин": "devin", "банкя": "bankya",
         "велинград": "velingrad", "горна баня": "gorna banya",
         "марлборо": "marlboro", "парламент": "parliament", "делиа": "delia",
-        "тереа": "terea", "мурати": "muratti", "л&м": "l&m", "виев": "veev",
+        "тереа": "terea", "мурати": "murati muratti", "л&м": "l&m", "виев": "veev",
         "софт физ": "soft fuse", "софт фюз": "soft fuse",
-        "силвър": "silver", "голд": "gold", "синьо": "blue", "син": "blue",
-        "червено": "red", "тъч": "touch", "аква": "aqua", "русет": "russet",
+        "силвър": "silver", "синър": "silver", "голд": "gold",
+        "синьо": "blue", "син": "blue", "блу": "blue",
+        "червено": "red", "ред": "red", "грий": "green", "грийн": "green",
+        "тъч": "touch", "аква": "aqua", "русет": "russet",
         "сиена": "sienna", "тик": "teak", "тюркоаз": "turquoise",
+        "амбър": "amber", "индиго": "indigo", "крафтед": "crafted", "файн": "fine",
         "1.500": "1.5л", "2.00": "2л", "2.200": "2.2л", "1.20": "1.2л", "1.25": "1.25л",
         "1.0": "1л", "1.5": "1.5л", "2.0": "2л", "0.75": "750мл", "0.7": "700мл",
         "0.5": "500мл", "0.33": "330мл", "0.25": "250мл", "0.2": "200мл",
     }
     for k, v in replacements.items():
         s = s.replace(k, v)
+    s = re.sub(r'\bxs\b', 'xs super slim slims', s)
     s = re.sub(r'\b(pet|x\d+|промо|promo|кен|can|бут|бутилка|стек|сан|класик|classic)\b', ' ', s)
     s = re.sub(r'(\d+(?:\.\d+)?)\s*(мл|ml|л|l|гр|г|g|кг|kg|бр)', r'\1\2', s)
     s = re.sub(r'[^а-яa-z0-9\s\.&]', ' ', s)
-    return " ".join(s.split())
+    norm_str = " ".join(s.split())
+    if re.search(r'[а-я]', norm_str):
+        phonetic = cyrillic_to_latin_phonetic(norm_str)
+        return f"{norm_str} ({phonetic})"
+    return norm_str
 
 def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
     name_norm = normalize_text(doc_name)
@@ -427,15 +445,16 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) as product rows with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-2) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
-3) DISCOUNTS & 100% BONUS LINES:
+2) ACCURATE BULGARIAN OCR: Read Cyrillic product names with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР' (not 'СИНЪР'), 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ'.
+3) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
+4) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
    - If there is a partial trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
-4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
+5) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
    - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box (for example: '3' packs of 'ВОДКА ФЛИРТ 0.5л /X 6/' where 1 pack costs 19.48 and total is 58.44 -> raw_qty=3, pieces_per_pack=6, unit_price_no_vat=19.48/6=3.2467).
    - If the invoice already lists individual pieces (e.g. '10' pcs of 'ЛОТО ПИЦА 75 ГР. /X 24/' at 0.675 each = 6.75 total), set pieces_per_pack = 1 and unit_price_no_vat = 0.675!
-5) All prices are WITHOUT VAT, so NEVER divide by 1.20.
-6) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
+6) All prices are WITHOUT VAT, so NEVER divide by 1.20.
+7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
                     data = json.loads(response.text)
@@ -449,15 +468,28 @@ CRITICAL RULES:
                             resolved[i] = (art_no, info_str)
                         else:
                             cleaned_nm = clean_invoice_item_name(r.get('doc_name', ''))
-                            unmatched_for_ai.append(f"Row {i}: raw='{r.get('doc_name', '')}' | clean='{cleaned_nm}'")
+                            norm_hint = normalize_text(r.get('doc_name', ''))
+                            unmatched_for_ai.append(f"Row {i}: raw='{r.get('doc_name', '')}' | clean='{cleaned_nm}' | translit='{norm_hint}'")
 
                     if unmatched_for_ai:
                         rules_hint = f"\nUser custom rules:\n{custom_rules}\n" if custom_rules.strip() else ""
                         match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the full store nomenclature below.
 MATCHING RULES:
-1) Transliterate Cyrillic/Latin brand names and variants accurately: ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB, МАРЛБОРО -> Marlboro, ПАРЛАМЕНТ -> Parliament, ДЕЛИА -> Delia, ТЕРЕА -> Terea, МУРАТИ -> Muratti, ВИЕВ -> Veev, СОФТ ФИЗ -> Soft Fuse, СИЛВЪР -> Silver, ГОЛД -> Gold, СИН/СИНЬО -> Blue, ЧЕРВЕНО -> Red, ТЪЧ -> Touch, АКВА -> Aqua.
+1) Transliterate Cyrillic/Latin brand names and variants accurately (use the 'translit' hint too):
+   - МАРЛБОРО -> Marlboro
+   - ПАРЛАМЕНТ -> Parliament
+   - ДЕЛИА -> Delia
+   - ТЕРЕА -> Terea
+   - МУРАТИ -> Murati OR Muratti (note: catalog spells some as MURATI and some as MURATTI—they are the exact same brand!)
+   - ВИЕВ -> Veev
+   - СОФТ ФИЗ / СОФТ ФЮЗ -> Soft Fuse
+   - СИЛВЪР / СИНЪР -> Silver
+   - СИЛВЪР БЛУ -> Silver (e.g. 'ПАРЛАМЕНТ СИЛВЪР БЛУ' -> 'PARLIAMENT SILVER', NEVER 'MANHATTAN')
+   - ГОЛД -> Gold, СИН/СИНЬО/БЛУ -> Blue, ЧЕРВЕНО -> Red, ГРИЙН -> Green, ТЪЧ -> Touch, АКВА -> Aqua
+   - XS in Bulgarian tobacco names corresponds to 'XS', 'SUPER SLIM', or 'SLIMS' in the catalog (e.g. 'МУРАТИ СИЛВЪР XS 100' -> 'MURATI SILVER SLIM'; 'ПАРЛАМЕНТ XS СИН 100' -> 'PARLIAMENT XS SUPER SLIM BLUE').
+   - ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
 2) NEVER mix different brands (e.g. NEVER match Parliament to Muratti, or Delia to Terea, or Marlboro to L&M).
-3) Prefer exact color/variant match first (Silver -> Silver, Blue -> Blue, Gold -> Gold); ONLY if that exact color does not exist in the nomenclature for that brand, pick the closest variant of the SAME brand.
+3) Match exact color/variant first (Silver -> Silver, Blue -> Blue, Gold -> Gold, Red -> Red, Green -> Green).
 4) Match exact volume/weight (e.g. 0.5л = 500мл, NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy) and exact flavor/type (NEVER match plain vodka to flavored vodka, or savory crackers to chocolate, or food/drinks to cigarettes/detergents).
 5) If no reasonable match of the same brand/type exists in the nomenclature, return empty string "".
 {rules_hint}
