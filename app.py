@@ -220,7 +220,6 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
                 art = float(m.group(2))
                 return art, f"[Правило] Арт No {int(art)}"
 
-    # Категорийни правила за VEEV ONE и VEEV IN PRIME (пълнители и устройства):
     if ("veev" in name_norm or "виев" in name_norm):
         is_device = any(w in raw_lower for w in ["у-во", "устройство", "кит", "kit", "device"])
         is_pod = any(w in raw_lower for w in ["теч", "пълнител", "1бр", "2бр", "амбър", "тюркоаз", "индиго", "манго", "ментол", "бер", "грозд", "диня", "ябълк", "прасков", "капсул", "pod"])
@@ -325,8 +324,8 @@ def find_best_supplier(extracted_name, extracted_eik, suppliers_list):
             best_id = s.get("ContragentID")
     return best_id
 
-def generate_with_fallback(client, contents_list, schema):
-    models_to_try = ["gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+def generate_with_fallback(client, contents_list, schema, is_ocr=False):
+    models_to_try = ["gemini-3.1-pro-preview", "gemini-3.1-flash-lite", "gemini-3-flash-preview"] if is_ocr else ["gemini-3.1-flash-lite", "gemini-3-flash-preview"]
     last_error = None
     for model_name in models_to_try:
         for attempt in range(2):
@@ -337,7 +336,7 @@ def generate_with_fallback(client, contents_list, schema):
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=schema,
-                        temperature=0.05,
+                        temperature=0.0,
                     ),
                 )
                 return response, model_name
@@ -484,7 +483,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) as product rows with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-2) ACCURATE BULGARIAN OCR & NO DUPLICATE LINES: Read Cyrillic product names with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР XS 100', 'МУРАТИ СИНЬО XS 100', 'VEEV ONE', 'VEEV IN PRIME'. NEVER read the exact same product line twice onto two different row numbers! Look carefully at each distinct row (for example, row 17 and row 18 must be two distinct lines from the invoice, never a duplicate of the same line).
+2) ACCURATE BULGARIAN OCR & STRICT HORIZONTAL LINE LOCK: Read Cyrillic product names on each exact horizontal line with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР XS 100', 'МУРАТИ СИНЬО XS 100', 'VEEV ONE', 'VEEV IN PRIME'. NEVER shift product names up or down across rows, and NEVER read the exact same product line twice onto two different row numbers! Verify that each row's product name, quantity, and unit price belong to the exact same printed row number (1, 2, 3... 27).
 3) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
 4) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
@@ -495,7 +494,7 @@ CRITICAL RULES:
 6) All prices are WITHOUT VAT, so NEVER divide by 1.20.
 7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
-                    response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData)
+                    response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData, is_ocr=True)
                     data = json.loads(response.text)
                     rows_data = data.get('rows', [])
                     unmatched_for_ai = []
@@ -538,7 +537,7 @@ Full Store Nomenclature (Art No: Name):
 Invoice Items to Match:
 """ + "\n".join(unmatched_for_ai)
                         try:
-                            m_resp, _ = generate_with_fallback(client, [match_prompt], CandidateMatchList)
+                            m_resp, _ = generate_with_fallback(client, [match_prompt], CandidateMatchList, is_ocr=False)
                             m_data = json.loads(m_resp.text)
                             for m in m_data.get('matches', []):
                                 r_idx = m.get('row_index')
