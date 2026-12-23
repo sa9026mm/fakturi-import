@@ -18,13 +18,13 @@ st.set_page_config(page_title="Импорт на фактури", layout="wide")
 st.title("Автоматичен импорт на фактури")
 
 class InvoiceRow(BaseModel):
-    invoice_row_no: int = Field(description="Exact printed row number (1, 2, 3...) from the first column of the invoice")
-    doc_name: str = Field(description="Exact product name printed on this row")
+    invoice_row_no: int = Field(description="Exact printed row number (1, 2, 3...) from the left margin of the invoice")
+    doc_name: str = Field(description="Exact product name printed on the top line of this numbered block")
     barcode: str = Field(default="", description="Barcode/EAN if printed on invoice, otherwise empty")
-    raw_qty: float = Field(description="Quantity printed in the Quantity (К-во / Брой) column on THIS exact row")
+    raw_qty: float = Field(description="Quantity printed IMMEDIATELY BELOW this product name (e.g. in '20 X 2.917 = 58.34', raw_qty is 20)")
     pieces_per_pack: int = Field(default=1, description="Pieces per pack ONLY if the invoice bills by pack/box AND the unit price printed on the invoice is for the ENTIRE pack/box. Otherwise 1.")
-    unit_price_no_vat: float = Field(description="Final net unit price WITHOUT VAT for 1 single piece printed on THIS exact row after discounts. Never shift prices from adjacent rows!")
-    net_line_total: float = Field(default=0.0, description="Final net line total WITHOUT VAT printed in the Total/Amount column on THIS exact row")
+    unit_price_no_vat: float = Field(description="Unit price WITHOUT VAT printed IMMEDIATELY BELOW this product name after 'X' (e.g. in '20 X 2.917 = 58.34', unit_price_no_vat is 2.917)")
+    net_line_total: float = Field(default=0.0, description="Line total WITHOUT VAT printed IMMEDIATELY BELOW this product name after '=' (e.g. in '20 X 2.917 = 58.34', net_line_total is 58.34)")
 
 class InvoiceData(BaseModel):
     supplier_eik: str = Field(default="", description="9-digit EIK / Bulstat of the supplier (ЕИК на доставчика), NOT the buyer СТЕО 17 (205840843)")
@@ -107,7 +107,7 @@ def save_rules_to_github(new_rules_text):
     except Exception as e:
         return False, f"Грешка при запис в GitHub: {e}"
 
-def prepare_file(uploaded_file, max_size=2400):
+def prepare_file(uploaded_file, max_size=2600):
     if uploaded_file.name.lower().endswith(".pdf"):
         return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
     image = Image.open(uploaded_file)
@@ -116,7 +116,7 @@ def prepare_file(uploaded_file, max_size=2400):
     if max(image.size) > max_size:
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=92)
+    image.save(buf, format="JPEG", quality=93)
     buf.seek(0)
     return Image.open(buf)
 
@@ -221,7 +221,6 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
                 art = float(m.group(2))
                 return art, f"[Правило] Арт No {int(art)}"
 
-    # Категорийни правила за VEEV ONE и VEEV in Prime (строго разделени!):
     if ("veev" in name_norm or "виев" in name_norm):
         is_device = any(w in raw_lower for w in ["у-во", "устройство", "кит", "kit", "device"])
         is_pod = any(w in raw_lower for w in ["теч", "пълнител", "1бр", "2бр", "амбър", "тюркоаз", "индиго", "манго", "ментол", "бер", "грозд", "диня", "ябълк", "прасков", "капсул", "pod"])
@@ -238,7 +237,6 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
                     return art_found, f"[Правило] {nm_found}"
                 return 3439.0, "[Правило] Veev in Prime пълнител (Арт No 3439)"
         else:
-            # VEEV ONE (без Prime): търсим артикул с 'one' и 'veev', и изключваме 'prime'!
             if is_device:
                 art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["one", "veev", "устройство"], excluded_keywords=["prime"])
                 if art_found is not None:
@@ -251,7 +249,6 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
                 art_found2, nm_found2 = find_nomen_art_by_keywords(df_nomen, ["veev", "пълнител"], excluded_keywords=["prime"])
                 if art_found2 is not None:
                     return art_found2, f"[Правило] {nm_found2}"
-                # Ако в номенклатурата има само един артикул за пълнител VEEV (напр. 3439), взимаме него само като краен резерв
                 art_found3, nm_found3 = find_nomen_art_by_keywords(df_nomen, ["veev", "пълнител"])
                 if art_found3 is not None:
                     return art_found3, f"[Правило] {nm_found3}"
@@ -490,18 +487,21 @@ if st.button("Генерирай файлове за импорт", type="primar
                 content_item = prepare_file(img_file)
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
-1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) as product rows with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-2) ACCURATE BULGARIAN OCR & STRICT HORIZONTAL LINE LOCK: Read Cyrillic product names on each exact horizontal line with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР XS 100', 'МУРАТИ СИНЬО XS 100', 'VEEV ONE', 'VEEV IN PRIME'.
-   - NEVER shift quantities or prices up or down between adjacent rows! Read the row number, product name, quantity (К-во), unit price (Ед. цена), and line total (Стойност) strictly along the SAME horizontal line across the table.
-   - Verify mathematically on EVERY single row that: raw_qty * unit_price_no_vat == net_line_total (to 2 decimal places). If raw_qty * unit_price_no_vat != net_line_total, re-read the horizontal row because you shifted a number from another row!
-3) DISCOUNTS & 100% BONUS LINES:
-   - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
-   - If there is a partial trade discount ('TO', 'TO1', 'ТО', 'отстъпка', or negative discount line below the item), subtract it so net_line_total is the final net total after discount.
-4) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
-   - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box (for example: '3' packs of 'ВОДКА ФЛИРТ 0.5л /X 6/' where 1 pack costs 19.48 and total is 58.44 -> raw_qty=3, pieces_per_pack=6, unit_price_no_vat=19.48/6=3.2467).
-   - If the invoice already lists individual pieces (e.g. '10' pcs of 'ЛОТО ПИЦА 75 ГР. /X 24/' at 0.675 each = 6.75 total), set pieces_per_pack = 1 and unit_price_no_vat = 0.675!
-5) All prices are WITHOUT VAT, so NEVER divide by 1.20.
-6) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
+1) TWO-LINE BLOCK LAYOUT (IMPORTANT FOR THERMAL RECEIPTS / NARROW INVOICES):
+   - Many Bulgarian invoices print each item as a TWO-LINE block:
+     Line A (top): `<row_no> <product_name>` (e.g. `13 ТТ МАРЛБОРО ГОЛД 2026 4.10EUR`)
+     Line B (indented directly BELOW Line A): `<qty> X <unit_price> = <line_total>` (e.g. `10 X 3.235 = 32.35 евро`)
+   - You MUST pair every `<product_name>` on Line A with the `<qty> X <unit_price> = <line_total>` printed IMMEDIATELY BELOW IT on Line B (NEVER take the `<qty> X <unit_price> = <line_total>` from the line ABOVE!).
+   - For tabular invoices where all columns are on a single horizontal line, match each product name to the quantity, unit price, and total on that exact horizontal line.
+2) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) with unit_price_no_vat = 0.0 and net_line_total = 0.0.
+3) ACCURATE BULGARIAN OCR: Read Cyrillic product names with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИВО XS 100', 'МУРАТИ СИНЬО XS 100', 'VEEV ONE', 'VEEV IN PRIME'.
+4) DISCOUNTS & 100% BONUS LINES:
+   - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value, set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product.
+   - If there is a partial trade discount, subtract it so net_line_total is the final net total after discount.
+5) PACKS / BOXES ('/X 6/', '/X 12/', '/X 24/'):
+   - Set pieces_per_pack > 1 ONLY when the invoice bills by pack/box AND the printed unit price is for the ENTIRE pack/box. If the invoice already lists individual pieces (e.g. '10 X 3.235 = 32.35'), set pieces_per_pack = 1.
+6) All prices are WITHOUT VAT, so NEVER divide by 1.20.
+7) SUPPLIER: Always extract the SELLER/ISSUER company name and 9-digit EIK from the top header (NEVER the buyer 'СТЕО 17 ЕООД' or EIK '205840843')."""
                 try:
                     response, used_model = generate_with_fallback(client, [content_item, prompt], InvoiceData, is_ocr=True)
                     data = json.loads(response.text)
