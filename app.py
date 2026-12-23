@@ -159,6 +159,7 @@ def normalize_text(s):
         "велинград": "velingrad", "горна баня": "gorna banya",
         "марлборо": "marlboro", "парламент": "parliament", "делиа": "delia",
         "тереа": "terea", "мурати": "muratti", "л&м": "l&m", "виев": "veev",
+        "софт физ": "soft fuse", "софт фюз": "soft fuse",
         "силвър": "silver", "голд": "gold", "синьо": "blue", "син": "blue",
         "червено": "red", "тъч": "touch", "аква": "aqua", "русет": "russet",
         "сиена": "sienna", "тик": "teak", "тюркоаз": "turquoise",
@@ -183,32 +184,11 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
         line_s = line.strip()
         if not line_s:
             continue
-
-        # 1) Естествени изречения от вида:
-        # "Всички разновидности на Марлборо да се нанасят под Арт.№ 581"
-        # "Всички сортове Вино Сайкъл 750мл влизат под Арт № 18"
-        m_nat = re.search(
-            r'(?:всички\s+(?:разновидности|сортове|видове)\s+(?:на\s+)?)?(.+?)\s+(?:да\s+се\s+(?:нанасят|записват|водят)|влизат|отива(?:т)?)\s+под\s+арт\.?\s*(?:№|no|#)?\s*(\d+)',
-            line_s,
-            flags=re.IGNORECASE
-        )
-        if m_nat:
-            kw_phrase = re.sub(r'^[-*•\s]+', '', m_nat.group(1)).strip()
-            kw_phrase = re.sub(r'^(?:всички\s+(?:разновидности|сортове|видове)\s+(?:на\s+)?)', '', kw_phrase, flags=re.IGNORECASE).strip()
-            kw_raw = kw_phrase.lower()
-            kw_norm = normalize_text(kw_phrase)
-            art = float(m_nat.group(2))
-            if (kw_raw and len(kw_raw) >= 3 and (kw_raw in raw_lower or kw_raw in clean_lower)) or (
-                kw_norm and len(kw_norm) >= 3 and kw_norm in name_norm
-            ):
-                return art, f"[Правило] Арт No {int(art)}"
-
-        # 2) Директен формат: "ключова дума -> Арт № 123"
         m = re.search(r'^-?\s*(.+?)\s*(?:->|→|=|:|влиза\s+под)\s*.*?(\d+)\s*$', line_s, flags=re.IGNORECASE)
         if m:
             kw_raw = m.group(1).lower().strip()
             kw_norm = normalize_text(m.group(1))
-            if (kw_raw and (kw_raw in raw_lower or kw_raw in clean_lower)) or (kw_norm and len(kw_norm) >= 3 and kw_norm in name_norm):
+            if (kw_raw and (kw_raw in raw_lower or kw_raw in clean_lower)) or (kw_norm and len(kw_norm) >= 4 and kw_norm in name_norm):
                 art = float(m.group(2))
                 return art, f"[Правило] Арт No {int(art)}"
 
@@ -475,10 +455,11 @@ CRITICAL RULES:
                         rules_hint = f"\nUser custom rules:\n{custom_rules}\n" if custom_rules.strip() else ""
                         match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the full store nomenclature below.
 MATCHING RULES:
-1) Transliterate Cyrillic/Latin brand names and colors accurately: ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB, МАРЛБОРО -> Marlboro, ПАРЛАМЕНТ -> Parliament, ДЕЛИА -> Delia, ТЕРЕА -> Terea, МУРАТИ -> Muratti, СИЛВЪР -> Silver, ГОЛД -> Gold, СИН/СИНЬО -> Blue, ЧЕРВЕНО -> Red, ТЪЧ -> Touch.
-2) Match EXACT color/variant and volume/weight first: NEVER match SILVER (Силвър) to GOLD (Голд) or BLUE (Синьо)! NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy.
-3) Match exact flavor/type: NEVER match plain vodka ('ВОДКА ФЛИРТ 0.5л') to flavored vodka ('зелена ябълка'). NEVER match savory biscuits/crackers ('ЧИЗИ СОЛЕНИ БИСКВИТИ') to chocolate! NEVER match food/drinks to magazines, newspapers, cigarettes, or detergents.
-4) If no reasonable match exists in the nomenclature, return empty string "".
+1) Transliterate Cyrillic/Latin brand names and variants accurately: ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB, МАРЛБОРО -> Marlboro, ПАРЛАМЕНТ -> Parliament, ДЕЛИА -> Delia, ТЕРЕА -> Terea, МУРАТИ -> Muratti, ВИЕВ -> Veev, СОФТ ФИЗ -> Soft Fuse, СИЛВЪР -> Silver, ГОЛД -> Gold, СИН/СИНЬО -> Blue, ЧЕРВЕНО -> Red, ТЪЧ -> Touch, АКВА -> Aqua.
+2) NEVER mix different brands (e.g. NEVER match Parliament to Muratti, or Delia to Terea, or Marlboro to L&M).
+3) Prefer exact color/variant match first (Silver -> Silver, Blue -> Blue, Gold -> Gold); ONLY if that exact color does not exist in the nomenclature for that brand, pick the closest variant of the SAME brand.
+4) Match exact volume/weight (e.g. 0.5л = 500мл, NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy) and exact flavor/type (NEVER match plain vodka to flavored vodka, or savory crackers to chocolate, or food/drinks to cigarettes/detergents).
+5) If no reasonable match of the same brand/type exists in the nomenclature, return empty string "".
 {rules_hint}
 Full Store Nomenclature (Art No: Name):
 {full_catalog_str}
