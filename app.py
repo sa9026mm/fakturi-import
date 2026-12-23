@@ -107,7 +107,7 @@ def save_rules_to_github(new_rules_text):
     except Exception as e:
         return False, f"Грешка при запис в GitHub: {e}"
 
-def prepare_file(uploaded_file, max_size=2000):
+def prepare_file(uploaded_file, max_size=2400):
     if uploaded_file.name.lower().endswith(".pdf"):
         return types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf")
     image = Image.open(uploaded_file)
@@ -116,7 +116,7 @@ def prepare_file(uploaded_file, max_size=2000):
     if max(image.size) > max_size:
         image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=90)
+    image.save(buf, format="JPEG", quality=92)
     buf.seek(0)
     return Image.open(buf)
 
@@ -484,7 +484,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) as product rows with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-2) ACCURATE BULGARIAN OCR: Read Cyrillic product names with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР', 'VEEV ONE', 'VEEV IN PRIME'. Never omit the brand word (like 'МАРЛБОРО') if it appears on that line.
+2) ACCURATE BULGARIAN OCR & NO DUPLICATE LINES: Read Cyrillic product names with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР XS 100', 'МУРАТИ СИНЬО XS 100', 'VEEV ONE', 'VEEV IN PRIME'. NEVER read the exact same product line twice onto two different row numbers! Look carefully at each distinct row (for example, row 17 and row 18 must be two distinct lines from the invoice, never a duplicate of the same line).
 3) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
 4) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
