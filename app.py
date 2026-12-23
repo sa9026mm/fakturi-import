@@ -193,6 +193,15 @@ def normalize_text(s):
         return f"{norm_str} ({phonetic})"
     return norm_str
 
+def find_nomen_art_by_keywords(df_nomen, required_keywords):
+    if df_nomen is None or df_nomen.empty:
+        return None, None
+    for _, row in df_nomen.iterrows():
+        nm = str(row.get('Име на артикул', '')).lower()
+        if all(kw.lower() in nm for kw in required_keywords):
+            return float(row['_art']), str(row.get('Име на артикул', ''))
+    return None, None
+
 def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
     name_norm = normalize_text(doc_name)
     raw_lower = str(doc_name).lower().strip()
@@ -210,6 +219,35 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
             if (kw_raw and (kw_raw in raw_lower or kw_raw in clean_lower)) or (kw_norm and len(kw_norm) >= 4 and kw_norm in name_norm):
                 art = float(m.group(2))
                 return art, f"[Правило] Арт No {int(art)}"
+
+    # Категорийни правила за VEEV ONE и VEEV IN PRIME (пълнители и устройства):
+    if ("veev" in name_norm or "виев" in name_norm):
+        is_device = any(w in raw_lower for w in ["у-во", "устройство", "кит", "kit", "device"])
+        is_pod = any(w in raw_lower for w in ["теч", "пълнител", "1бр", "2бр", "амбър", "тюркоаз", "индиго", "манго", "ментол", "бер", "грозд", "диня", "ябълк", "прасков", "капсул", "pod"])
+        is_prime = ("prime" in raw_lower or "прайм" in raw_lower)
+
+        if is_prime:
+            if is_device:
+                art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["veev", "prime", "устройство"])
+                if art_found is not None:
+                    return art_found, f"[Правило] {nm_found}"
+                return 2987.0, "[Правило] VEEV in Prime устройство"
+            else:
+                art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["veev", "prime", "пълнител"])
+                if art_found is not None:
+                    return art_found, f"[Правило] {nm_found}"
+                return 3439.0, "[Правило] Veev in Prime пълнител (Арт No 3439)"
+        else:
+            if is_device:
+                art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["one", "veev", "устройство"])
+                if art_found is not None:
+                    return art_found, f"[Правило] {nm_found}"
+                return 2987.0, "[Правило] ONE VEEV устройство (Арт No 2987)"
+            elif is_pod:
+                art_found, nm_found = find_nomen_art_by_keywords(df_nomen, ["veev", "пълнител"])
+                if art_found is not None:
+                    return art_found, f"[Правило] {nm_found}"
+                return 3439.0, "[Правило] Veev in Prime пълнител (Арт No 3439)"
 
     if "шато карнобат" in name_norm and ("3л" in name_norm or "3 l" in name_norm):
         return 10.0, "[Правило] Шато Карнобат 3л (Арт No 10)"
@@ -446,7 +484,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) as product rows with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-2) ACCURATE BULGARIAN OCR & HORIZONTAL ROW LOCK: Read Cyrillic product names on each exact horizontal line with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР', 'VEEV ONE'. NEVER copy a brand name from a lower or upper row onto another row (e.g. check that the brand name matches the price tier on that exact line).
+2) ACCURATE BULGARIAN OCR: Read Cyrillic product names with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО ЧЕРВЕНО 100', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР', 'VEEV ONE', 'VEEV IN PRIME'. Never omit the brand word (like 'МАРЛБОРО') if it appears on that line.
 3) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
 4) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
@@ -477,19 +515,19 @@ CRITICAL RULES:
                         match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the full store nomenclature below.
 MATCHING RULES:
 1) Transliterate Cyrillic/Latin brand names and variants accurately (use the 'translit' hint too):
-   - МАРЛБОРО -> Marlboro
+   - МАРЛБОРО -> Marlboro (Note: if an invoice line says just 'ТТ ЧЕРВЕНО 100 2026' without a brand name, it is 'MARLBORO RED 100'!)
    - ПАРЛАМЕНТ -> Parliament
    - ДЕЛИА -> Delia
    - ТЕРЕА -> Terea
-   - МУРАТИ -> Murati OR Muratti (note: catalog spells some as MURATI and some as MURATTI—they are the exact same brand!)
-   - VEEV ONE / ВИЕВ -> Veev / Veev in Prime пълнител (NEVER match 'VEEV ONE' liquid pods to 'ID' tobacco sticks like 'ID WARM AMBER', 'ID POLAR GREEN', or 'ID FLORA PINK'!)
+   - МУРАТИ -> Murati OR Muratti (catalog spells some as MURATI and some as MURATTI—they are the exact same brand!)
+   - VEEV ONE / VEEV IN PRIME / ВИЕВ -> Veev in Prime пълнител (for pods/liquids) or ONE VEEV / VEEV in Prime устройство (for devices)
    - СОФТ ФИЗ / СОФТ ФЮЗ -> Soft Fuse
-   - СИЛВЪР / СИНЪР / СИВО -> Silver (NEVER match СИЛВЪР or СИВО to BLUE!)
+   - СИЛВЪР / СИНЪР / СИВО -> Silver (ALWAYS match 'МУРАТИ СИВО XS 100' or 'МУРАТИ СИЛВЪР XS 100' to 'MURATI SILVER SLIM' Art No 795, NEVER to 'MURATTI BLUE SLIMS' 796!)
    - СИЛВЪР БЛУ -> Silver (e.g. 'ПАРЛАМЕНТ СИЛВЪР БЛУ' -> 'PARLIAMENT SILVER', NEVER 'MANHATTAN')
    - ГОЛД -> Gold, СИН/СИНЬО/БЛУ -> Blue, ЧЕРВЕНО -> Red, ГРИЙН -> Green, ТЪЧ -> Touch, АКВА -> Aqua
    - XS in Bulgarian tobacco names corresponds to 'XS', 'SUPER SLIM', or 'SLIMS' in the catalog (e.g. 'МУРАТИ СИЛВЪР XS 100' -> 'MURATI SILVER SLIM'; 'ПАРЛАМЕНТ XS СИН 100' -> 'PARLIAMENT XS SUPER SLIM BLUE').
    - ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
-2) NEVER mix different brands (e.g. NEVER match VEEV to ID, NEVER match Parliament to Muratti, NEVER match Delia to Terea, NEVER match Marlboro to L&M).
+2) NEVER mix different brands (NEVER match VEEV to ID, NEVER match Parliament to Muratti, NEVER match Delia to Terea, NEVER match Marlboro to L&M).
 3) Match exact color/variant first (Silver -> Silver, Blue -> Blue, Gold -> Gold, Red -> Red, Green -> Green).
 4) Match exact volume/weight (e.g. 0.5л = 500мл, NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy) and exact flavor/type (NEVER match plain vodka to flavored vodka, or savory crackers to chocolate, or food/drinks to cigarettes/detergents).
 5) If no reasonable match of the same brand/type exists in the nomenclature, return empty string "".
