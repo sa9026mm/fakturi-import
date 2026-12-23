@@ -41,6 +41,29 @@ class CandidateChoice(BaseModel):
 class CandidateMatchList(BaseModel):
     matches: list[CandidateChoice]
 
+def load_rules_from_github():
+    token = st.secrets.get("GITHUB_TOKEN", "") if hasattr(st, "secrets") else ""
+    if not token:
+        return None
+    repo = "sa9026mm/fakturi-import"
+    path = "rules.txt"
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "streamlit-fakturi-app"
+    }
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            content_b64 = data.get("content", "")
+            if content_b64:
+                return base64.b64decode(content_b64).decode("utf-8")
+    except Exception:
+        pass
+    return None
+
 def save_rules_to_github(new_rules_text):
     token = st.secrets.get("GITHUB_TOKEN", "") if hasattr(st, "secrets") else ""
     if not token:
@@ -102,7 +125,9 @@ def clean_invoice_item_name(s):
     s = re.sub(r'^#?ПОД\.?\s*', '', s, flags=re.IGNORECASE)
     s = re.sub(r'^\d{5,8}\s+', '', s)
     s = re.sub(r'/\s*(?:x|х)?\s*\d+\s*(?:бр\.?)?\s*/?', ' ', s, flags=re.IGNORECASE)
-    s = re.sub(r'\b(?:ВП|ПЩ|БФ|МВ|BG)\b', ' ', s)
+    s = re.sub(r'\b(?:ВП|ПЩ|БФ|МВ|BG|ТТ)\b', ' ', s)
+    s = re.sub(r'\b202\d\b', ' ', s)
+    s = re.sub(r'\b\d+[\.,]\d{2}\s*(?:eur|bgn|лв|евро)\b', ' ', s, flags=re.IGNORECASE)
     s = re.sub(r'\bВА\s+Б\.ЕМИ\b', 'Еми', s, flags=re.IGNORECASE)
     s = re.sub(r'\bВА\s+Б\.ЛОКУМКИ\b', 'Суит + Локумки', s, flags=re.IGNORECASE)
     s = re.sub(r'\bВА\s+ГРИЗИНИ\b', 'Гризини', s, flags=re.IGNORECASE)
@@ -132,15 +157,20 @@ def normalize_text(s):
         "шуменско": "shumensko", "пиринско": "pirinsko", "старопрамен": "staropramen",
         "хайнекен": "heineken", "девин": "devin", "банкя": "bankya",
         "велинград": "velingrad", "горна баня": "gorna banya",
+        "марлборо": "marlboro", "парламент": "parliament", "делиа": "delia",
+        "тереа": "terea", "мурати": "muratti", "л&м": "l&m", "виев": "veev",
+        "силвър": "silver", "голд": "gold", "синьо": "blue", "син": "blue",
+        "червено": "red", "тъч": "touch", "аква": "aqua", "русет": "russet",
+        "сиена": "sienna", "тик": "teak", "тюркоаз": "turquoise",
         "1.500": "1.5л", "2.00": "2л", "2.200": "2.2л", "1.20": "1.2л", "1.25": "1.25л",
         "1.0": "1л", "1.5": "1.5л", "2.0": "2л", "0.75": "750мл", "0.7": "700мл",
         "0.5": "500мл", "0.33": "330мл", "0.25": "250мл", "0.2": "200мл",
     }
     for k, v in replacements.items():
         s = s.replace(k, v)
-    s = re.sub(r'\b(pet|x\d+|промо|promo|кен|can|бут|бутилка|стек|сан)\b', ' ', s)
+    s = re.sub(r'\b(pet|x\d+|промо|promo|кен|can|бут|бутилка|стек|сан|класик|classic)\b', ' ', s)
     s = re.sub(r'(\d+(?:\.\d+)?)\s*(мл|ml|л|l|гр|г|g|кг|kg|бр)', r'\1\2', s)
-    s = re.sub(r'[^а-яa-z0-9\s\.]', ' ', s)
+    s = re.sub(r'[^а-яa-z0-9\s\.&]', ' ', s)
     return " ".join(s.split())
 
 def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
@@ -153,11 +183,32 @@ def check_rules_and_barcode(doc_name, barcode, df_nomen, custom_rules):
         line_s = line.strip()
         if not line_s:
             continue
+
+        # 1) Естествени изречения от вида:
+        # "Всички разновидности на Марлборо да се нанасят под Арт.№ 581"
+        # "Всички сортове Вино Сайкъл 750мл влизат под Арт № 18"
+        m_nat = re.search(
+            r'(?:всички\s+(?:разновидности|сортове|видове)\s+(?:на\s+)?)?(.+?)\s+(?:да\s+се\s+(?:нанасят|записват|водят)|влизат|отива(?:т)?)\s+под\s+арт\.?\s*(?:№|no|#)?\s*(\d+)',
+            line_s,
+            flags=re.IGNORECASE
+        )
+        if m_nat:
+            kw_phrase = re.sub(r'^[-*•\s]+', '', m_nat.group(1)).strip()
+            kw_phrase = re.sub(r'^(?:всички\s+(?:разновидности|сортове|видове)\s+(?:на\s+)?)', '', kw_phrase, flags=re.IGNORECASE).strip()
+            kw_raw = kw_phrase.lower()
+            kw_norm = normalize_text(kw_phrase)
+            art = float(m_nat.group(2))
+            if (kw_raw and len(kw_raw) >= 3 and (kw_raw in raw_lower or kw_raw in clean_lower)) or (
+                kw_norm and len(kw_norm) >= 3 and kw_norm in name_norm
+            ):
+                return art, f"[Правило] Арт No {int(art)}"
+
+        # 2) Директен формат: "ключова дума -> Арт № 123"
         m = re.search(r'^-?\s*(.+?)\s*(?:->|→|=|:|влиза\s+под)\s*.*?(\d+)\s*$', line_s, flags=re.IGNORECASE)
         if m:
             kw_raw = m.group(1).lower().strip()
             kw_norm = normalize_text(m.group(1))
-            if (kw_raw and (kw_raw in raw_lower or kw_raw in clean_lower)) or (kw_norm and len(kw_norm) >= 4 and kw_norm in name_norm):
+            if (kw_raw and (kw_raw in raw_lower or kw_raw in clean_lower)) or (kw_norm and len(kw_norm) >= 3 and kw_norm in name_norm):
                 art = float(m.group(2))
                 return art, f"[Правило] Арт No {int(art)}"
 
@@ -268,6 +319,11 @@ if "pending_rule" in st.session_state:
     cur_r = st.session_state.get("rules_text", "")
     updated_r = (cur_r.rstrip() + "\n" + new_r).strip()
     st.session_state["rules_text"] = updated_r
+    try:
+        with open("rules.txt", "w", encoding="utf-8") as f:
+            f.write(updated_r)
+    except Exception:
+        pass
     ok_gh, msg_gh = save_rules_to_github(updated_r)
     st.session_state["gh_status"] = (ok_gh, msg_gh)
 
@@ -293,7 +349,10 @@ with st.sidebar:
 
     st.subheader("2. Специални правила (Памет)")
     if "rules_text" not in st.session_state:
-        if os.path.exists("rules.txt"):
+        gh_rules = load_rules_from_github()
+        if gh_rules is not None:
+            st.session_state["rules_text"] = gh_rules
+        elif os.path.exists("rules.txt"):
             with open("rules.txt", "r", encoding="utf-8") as f:
                 st.session_state["rules_text"] = f.read()
         else:
@@ -416,8 +475,8 @@ CRITICAL RULES:
                         rules_hint = f"\nUser custom rules:\n{custom_rules}\n" if custom_rules.strip() else ""
                         match_prompt = f"""You are a Bulgarian retail store inventory expert. Match each invoice item to the SINGLE best matching Art No from the full store nomenclature below.
 MATCHING RULES:
-1) Transliterate Cyrillic/Latin brand names accurately: ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
-2) Match EXACT volume/weight first (e.g. 0.5л = 500мл, NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy).
+1) Transliterate Cyrillic/Latin brand names and colors accurately: ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB, МАРЛБОРО -> Marlboro, ПАРЛАМЕНТ -> Parliament, ДЕЛИА -> Delia, ТЕРЕА -> Terea, МУРАТИ -> Muratti, СИЛВЪР -> Silver, ГОЛД -> Gold, СИН/СИНЬО -> Blue, ЧЕРВЕНО -> Red, ТЪЧ -> Touch.
+2) Match EXACT color/variant and volume/weight first: NEVER match SILVER (Силвър) to GOLD (Голд) or BLUE (Синьо)! NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy.
 3) Match exact flavor/type: NEVER match plain vodka ('ВОДКА ФЛИРТ 0.5л') to flavored vodka ('зелена ябълка'). NEVER match savory biscuits/crackers ('ЧИЗИ СОЛЕНИ БИСКВИТИ') to chocolate! NEVER match food/drinks to magazines, newspapers, cigarettes, or detergents.
 4) If no reasonable match exists in the nomenclature, return empty string "".
 {rules_hint}
@@ -524,11 +583,6 @@ for idx, doc in enumerate(docs_list):
                         doc["df"].at[r_i, "Доставна цена с ДДС"] = round(new_p * 1.20, 4)
                         doc["df"].at[r_i, "_Проверка (Фактура -> Номенклатура)"] = raw_doc
                         new_rule = f"- {raw_doc} -> влиза под Арт № {int(chosen_art)}"
-                        try:
-                            with open("rules.txt", "a", encoding="utf-8") as f:
-                                f.write("\n" + new_rule)
-                        except Exception:
-                            pass
                         st.session_state["pending_rule"] = new_rule
                         st.rerun()
 
