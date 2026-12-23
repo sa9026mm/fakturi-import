@@ -170,7 +170,8 @@ def normalize_text(s):
         "марлборо": "marlboro", "парламент": "parliament", "делиа": "delia",
         "тереа": "terea", "мурати": "murati muratti", "л&м": "l&m", "виев": "veev",
         "софт физ": "soft fuse", "софт фюз": "soft fuse",
-        "силвър": "silver", "синър": "silver", "голд": "gold",
+        "силвър": "silver", "синър": "silver", "сиво": "silver", "сив": "silver",
+        "голд": "gold",
         "синьо": "blue", "син": "blue", "блу": "blue",
         "червено": "red", "ред": "red", "грий": "green", "грийн": "green",
         "тъч": "touch", "аква": "aqua", "русет": "russet",
@@ -445,7 +446,7 @@ if st.button("Генерирай файлове за импорт", type="primar
                 prompt = """Extract ALL product rows sequentially from this Bulgarian invoice or receipt from row 1 to the very last row before totals.
 CRITICAL RULES:
 1) SEQUENTIAL COMPLETENESS: Read EVERY numbered row in order (invoice_row_no = 1, 2, 3...) without skipping, merging, or duplicating rows, even if two rows have similar names or identical prices. Include bonus/gift rows (e.g. starting with '#ПОД.' or with 0.00 value) as product rows with unit_price_no_vat = 0.0 and net_line_total = 0.0.
-2) ACCURATE BULGARIAN OCR: Read Cyrillic product names with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР' (not 'СИНЪР'), 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ'.
+2) ACCURATE BULGARIAN OCR & HORIZONTAL ROW LOCK: Read Cyrillic product names on each exact horizontal line with extreme care—especially tobacco/cigarette names like 'ДЕЛИА КЛАСИК СИЛВЪР', 'МАРЛБОРО', 'ПАРЛАМЕНТ', 'ТЕРЕА', 'МУРАТИ СИЛВЪР', 'VEEV ONE'. NEVER copy a brand name from a lower or upper row onto another row (e.g. check that the brand name matches the price tier on that exact line).
 3) ROW ALIGNMENT & MATH CHECK: When there are intermediate columns (like Batch/Партида, Expiry date, Barcode), carefully match each product row to its OWN Quantity (raw_qty), Unit Price, and Total Amount (net_line_total) on the exact same horizontal line. Always verify raw_qty * pieces_per_pack * unit_price_no_vat ~= net_line_total.
 4) DISCOUNTS & 100% BONUS LINES:
    - If a line has 'Арт. отст %' = 100.00 or 'Сума' = 0.000, or is immediately followed by a separate line '100% Търг. Отстъпка' with a negative amount canceling the item's value (e.g. +11.50 and -11.50), set unit_price_no_vat = 0.0 and net_line_total = 0.0, and DO NOT output the discount line as a separate product!
@@ -481,14 +482,14 @@ MATCHING RULES:
    - ДЕЛИА -> Delia
    - ТЕРЕА -> Terea
    - МУРАТИ -> Murati OR Muratti (note: catalog spells some as MURATI and some as MURATTI—they are the exact same brand!)
-   - ВИЕВ -> Veev
+   - VEEV ONE / ВИЕВ -> Veev / Veev in Prime пълнител (NEVER match 'VEEV ONE' liquid pods to 'ID' tobacco sticks like 'ID WARM AMBER', 'ID POLAR GREEN', or 'ID FLORA PINK'!)
    - СОФТ ФИЗ / СОФТ ФЮЗ -> Soft Fuse
-   - СИЛВЪР / СИНЪР -> Silver
+   - СИЛВЪР / СИНЪР / СИВО -> Silver (NEVER match СИЛВЪР or СИВО to BLUE!)
    - СИЛВЪР БЛУ -> Silver (e.g. 'ПАРЛАМЕНТ СИЛВЪР БЛУ' -> 'PARLIAMENT SILVER', NEVER 'MANHATTAN')
    - ГОЛД -> Gold, СИН/СИНЬО/БЛУ -> Blue, ЧЕРВЕНО -> Red, ГРИЙН -> Green, ТЪЧ -> Touch, АКВА -> Aqua
    - XS in Bulgarian tobacco names corresponds to 'XS', 'SUPER SLIM', or 'SLIMS' in the catalog (e.g. 'МУРАТИ СИЛВЪР XS 100' -> 'MURATI SILVER SLIM'; 'ПАРЛАМЕНТ XS СИН 100' -> 'PARLIAMENT XS SUPER SLIM BLUE').
    - ХЕЛЛ/HELL -> Хел, КСИКСО/XIXO -> Хихо, МОНСТЪР/MONSTER -> Monster, ФЮЗТИЙ/FUZETEA -> Fuzetea, ЧИЗИ/ЮЛКЕР -> Чизи/Ulker, ЛОТО -> Lotto, ЛОАКЕР -> Loacker, МИЛКА -> Milka, БББ -> BBB.
-2) NEVER mix different brands (e.g. NEVER match Parliament to Muratti, or Delia to Terea, or Marlboro to L&M).
+2) NEVER mix different brands (e.g. NEVER match VEEV to ID, NEVER match Parliament to Muratti, NEVER match Delia to Terea, NEVER match Marlboro to L&M).
 3) Match exact color/variant first (Silver -> Silver, Blue -> Blue, Gold -> Gold, Red -> Red, Green -> Green).
 4) Match exact volume/weight (e.g. 0.5л = 500мл, NEVER match 0.5л vodka to 200мл; NEVER match 250мл energy drink to 500мл; NEVER match 120г biscuits to 250г candy) and exact flavor/type (NEVER match plain vodka to flavored vodka, or savory crackers to chocolate, or food/drinks to cigarettes/detergents).
 5) If no reasonable match of the same brand/type exists in the nomenclature, return empty string "".
